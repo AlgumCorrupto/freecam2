@@ -1,0 +1,61 @@
+[camera]
+fov = 40.0
+min_fov = 5.0
+max_fov = 150.0
+fov_rate = 25.0
+speed = 25.0
+min_speed = 0.1
+max_speed = 2000.0
+boost = 5.0
+accel = 10.0
+friction = 16.0
+wheel_speed_step = 0.002
+sensitivity = 0.0025
+smoothing = false
+look_smooth = 12.0
+roll_rate = 0.5
+max_pitch_deg = 89.0
+
+[orbit]
+distance = 20.0
+min_distance = 0.5
+max_distance = 300.0
+elevation_deg = 11.459156
+focus_height = 0.0
+zoom_rate = 0.9
+zoom_boost = 3.0
+wheel_zoom_step = 0.002
+
+[relative]
+speed = 5.0
+rotate_with_vehicle = true
+chase_offset = [
+    0.0,
+    2.0,
+    6.0,
+]
+
+[ui]
+window_width = 520.0
+window_height = 640.0
+
+[keys]
+forward = 'W'
+back = 'S'
+left = 'A'
+right = 'D'
+up = 'R'
+down = 'F'
+boost = 'Shift'
+roll_left = 'Q'
+roll_right = 'E'
+reset_roll = 'O'
+fov_wider = 'Z'
+fov_narrower = 'X'
+toggle = 'P'
+mode_free = 'Num1'
+mode_orbit = 'Num2'
+mode_relative = 'Num3'
+prev_racer = 'OpenBracket'
+next_racer = 'CloseBracket'
+rotate_with_vehicle = 'G'

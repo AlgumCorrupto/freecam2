@@ -1,0 +1,19 @@
+[package]
+name = "cc-freecam"
+version = "0.1.0"
+edition = "2021"
+description = "Cinematic Club freecam for Midnight Club 3 (PCSX2) over PINE, with an egui UI"
+
+[dependencies]
+eframe = "0.31"
+pine-client = "0.1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tokio = { version = "1", features = ["rt", "time", "sync", "net"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"        # whole-program optimisation across all crates
+codegen-units = 1  # one unit = best inlining/optimisation, slower compile
+panic = "abort"    # smaller + faster; a panic in any thread ends the process
+strip = "symbols"
