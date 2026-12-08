@@ -661,6 +661,10 @@ impl eframe::App for App {
                 if !connected && ui.button("Connect").clicked() {
                     let _ = self.tx.send(Cmd::Connect);
                 }
+                // Offered only after the "page isn't empty" refusal (e.g. left over from a crashed run).
+                if !connected && status.contains("isn't empty") && ui.button("Connect anyway").clicked() {
+                    let _ = self.tx.send(Cmd::ConnectForce);
+                }
             });
             // The status can be a long error (PINE socket errors etc.), so it gets its own full-width,
             // wrapping line instead of sharing a row with the button.

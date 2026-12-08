@@ -269,6 +269,12 @@ impl<M: Memory> Game<M> {
     /// Verify the game, install the (inactive) hook. Safe to call again after a crash:
     /// an already-installed hook is detected and reused.
     pub async fn install(mem: M, a: Addrs) -> Result<Self> {
+        Self::install_with(mem, a, false).await
+    }
+
+    /// Like `install`, but with `force` the "data page must be empty" check is skipped and whatever
+    /// the page holds gets overwritten (the "Connect anyway" button, for leftovers of a crashed run).
+    pub async fn install_with(mem: M, a: Addrs, force: bool) -> Result<Self> {
         let head = mem.read_u64(a.cam_routine).await?;
         let (w0, w1) = (head as u32, (head >> 32) as u32);
         let fov_word = mem.read_u32(a.fov_instr).await?;
@@ -303,7 +309,7 @@ impl<M: Memory> Game<M> {
         let garage = check_garage(&mem, &a).await?;
 
         // Our data page must be unused RAM (a previous run of this tool, i.e. `already`, left its own data there).
-        if !already {
+        if !already && !force {
             let page = a.obj_slot & !0xFFF;
             for off in (0..0x1000u32).step_by(8) {
                 if mem.read_u64(page + off).await? != 0 {
@@ -406,7 +412,8 @@ impl<M: Memory> Game<M> {
         self.mem.write_u32(self.a.fov_instr, LWC1_F12_0X88_V1).await
     }
 
-    /// Put the original code back (also unfreezes). Stubs stay in RAM, harmless.
+    /// Put the original code back (also unfreezes), then zero our data slots so the next run finds the
+    /// page empty. Stubs stay in RAM, harmless: nothing jumps to them any more.
     pub async fn uninstall(&self) -> Result<()> {
         self.unfreeze().await?;
         if let Some(site) = self.orig_site {
@@ -414,7 +421,24 @@ impl<M: Memory> Game<M> {
         }
         self.mem
             .write_u64(self.a.cam_routine, (LW_V1_0X30_V0 as u64) << 32 | self.orig0 as u64)
-            .await
+            .await?;
+        self.clear_data().await
+    }
+
+    /// Zero everything this tool keeps on its data page (slots + both pose buffers).
+    async fn clear_data(&self) -> Result<()> {
+        let a = &self.a;
+        let end = [a.matrix + 48, a.matrix_b + 48, a.obj_slot + 4, a.flag_slot + 4, a.ptr_slot + 4, a.fov_slot + 4, a.hide_state + 4]
+            .into_iter()
+            .max()
+            .unwrap();
+        let start = a.obj_slot & !0xFFF; // the page base (DATA_BASE)
+        let mut addr = start;
+        while addr < end {
+            self.mem.write_u64(addr, 0).await?;
+            addr += 8;
+        }
+        Ok(())
     }
 }
 
@@ -657,6 +681,27 @@ mod tests {
         let ram = fresh(0x8C82_0008);
         let _ = block_on(Game::install(&ram, a)).unwrap();
         assert!(block_on(Game::install(&ram, a)).is_ok());
+    }
+
+    #[test]
+    fn uninstall_leaves_the_data_page_empty_and_force_skips_the_check() {
+        let a = Addrs::REMIX;
+        let ram = fresh(0x8C82_0008);
+        let g = block_on(Game::install(&ram, a)).unwrap();
+        block_on((&ram).write_u32(a.obj_slot, 0x0100_0000)).unwrap(); // the stub stores the camera pointer
+        block_on(g.set_pose(&[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 2., 3.], 40.0)).unwrap();
+        block_on(g.uninstall()).unwrap();
+        // a fresh run after a clean exit is not refused
+        assert!(block_on(Game::install(&ram, a)).is_ok());
+
+        // leftovers of a crashed run (no uninstall, code already restored) are refused...
+        let ram = fresh(0x8C82_0008);
+        block_on((&ram).write_u32(a.obj_slot, 0x0100_0000)).unwrap();
+        let err = block_on(Game::install(&ram, a)).err().expect("must refuse");
+        assert!(err.to_string().contains("isn't empty"), "{err}");
+        // ...unless forced
+        assert!(block_on(Game::install_with(&ram, a, true)).is_ok());
+        assert_eq!(block_on((&ram).read_u32(a.obj_slot)).unwrap(), 0);
     }
 
     #[test]

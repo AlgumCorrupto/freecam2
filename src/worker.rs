@@ -41,6 +41,8 @@ pub enum Pose {
 
 pub enum Cmd {
     Connect,
+    /// Connect even if the data page isn't empty (overwrites it).
+    ConnectForce,
     /// Ask for the game's current camera matrix, to seed the freecam.
     Enable,
     Disable,
@@ -211,9 +213,10 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, shared: Arc<Shared>, ctx: eframe::e
         let mut frame_arrived = false;
         if let Some(cmd) = cmd {
             match cmd {
-                Cmd::Connect => {
+                Cmd::Connect | Cmd::ConnectForce => {
+                    let force = matches!(cmd, Cmd::ConnectForce);
                     shared.with(|s| s.status = "Connecting…".into());
-                    match connect().await {
+                    match connect(force).await {
                         Ok(g) => {
                             let note = g.garage_note.clone();
                             game = Some(g);
@@ -367,9 +370,9 @@ async fn read_target(g: &Game<Pine>, poller: &Poller, slot: u32) -> Result<Matri
         .ok_or_else(|| format!("racer #{slot} isn't readable right now"))
 }
 
-async fn connect() -> Result<Game<Pine>, Box<dyn std::error::Error + Send + Sync>> {
+async fn connect(force: bool) -> Result<Game<Pine>, Box<dyn std::error::Error + Send + Sync>> {
     let pine = Pine::connect()?;
-    Game::install(pine, Addrs::REMIX).await
+    Game::install_with(pine, Addrs::REMIX, force).await
 }
 
 async fn wait_for_live_matrix(g: &Game<Pine>) -> Result<Matrix12, String> {
