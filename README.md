@@ -74,7 +74,23 @@ branch/jump, FOV site must be `lwc1 $f12,0x88($v1)`. Otherwise it refuses.
 Checked against the Remix 213.55 dump: `get_current_camera_pointer` @0x515790 (`lw v0,8(a0)` first, so relocatable),
 `lwc1 $f12,0x88($v1)` @0x31F2A4 in `camViewCS::Draw`, whose `$ra` is already saved (so the FOV `jal` is safe).
 The getter returns `cam+0x40` if byte `cam+0x7C` is non-zero, else `cam+0x10`; the seed read mirrors that.
-Scratch RAM 0x1A0008..0x1A04C8 is the dead crt0 `ENTRYPOINT` code.
+Code stubs go in scratch RAM 0x1A0008..0x1A04C8 (the dead crt0 `ENTRYPOINT` code). All data written while the freecam runs
+(pose buffers, flag, FOV, pointers) sits on a separate page, `DATA_BASE` = 0x180000 in `src/game.rs`: RAM below the image
+(both builds link at 0x1A0000) that nothing in the dump addresses, so frequent PINE writes never touch a page that holds compiled
+code. Install refuses to use the page unless it reads as all zeros.
+
+## Garage menu
+In the garage the right stick orbits the camera and hides the menu: `mcGarage::UpdateCameraRotate` sets the Flash variable
+`RStick` (1 = stick in use) on the garage's two flash movies (`this+0x14`, `this+0x18` in the Remix build; the alpha build has
+them at +0x18/+0x1C). While the freecam is on we want the same thing, so the `jal UpdateCameraRotate` at 0x3371EC (in
+`sub_3371D0`, reached only in the garage's main state) is redirected to a stub in scratch RAM (`hide_stub_words`). The stub
+calls the original function, then, if the freecam flag is set, calls `mcFlash::SetContextVariable(flash, "RStick", 1)` on both
+movies (0x320848); once the freecam turns off it sets them back to 0 a single time. Doing it after the original call also
+covers the idle auto-rotate state, where `UpdateCameraRotate` returns early without touching `RStick`.
+Everything is verified before patching (the site is a `jal`, "RStick" is at 0x651580, a call to `SetContextVariable` exists at
+0x3384F8..). If a check fails the freecam still works and the status line says the garage hide is unavailable.
+`SetContextVariable` (0x320848) is collapsed in the dump; its address was derived from the neighbouring
+`mcFlash::UpdateLoading` (0x320C60) and the sizes of the collapsed functions in between.
 
 ## Racers (player + opponents)
 `src/opponents.rs` follows `mcRacerManager::sm_Instance` → racer → car → `mcCarInstance` (vtable `0x627630`, matrix at +0x10)
@@ -83,13 +99,15 @@ a vtable re-check per poll detects a restarted race and re-resolves. In the UI: 
 **Go** teleports it 10 units behind/3 up. The racer array start (+0x00) is inferred from callers (AddRacer is collapsed
 in the dump), so if the list shows "none" during a race, that offset is the first thing to check.
 
-## Unverified (I could not run any of this)
-- Orbit/Relative: the new camera math was cross-checked against a line-for-line Python port (sign conventions vs `look_at`,
-  attach/toggle round trips), but the Rust is **not compiled** either. Per-frame cost is ~20 PINE round trips (13 racer
-  read + 7 pose write); if that's too slow on your machine, batching the reads is the first optimisation.
-- **The full app is not compiled** (`main.rs` needs a recent toolchain for eframe 0.31). `camera.rs` and `config.rs` were compiled and their tests run standalone (26 pass); the egui wiring in `main.rs` for the config UI is unbuilt, so expect a compile error or two there.
-- `src/mem.rs` assumes pine-client exposes `read_u32/write_u32/read_u64/write_u64`; adjust there if not.
-- eframe is pinned to 0.31 (`MouseMoved`, `CursorGrab`, `ViewportCommand` names).
-- Assumes PCSX2 invalidates recompiled blocks when PINE writes code. If the game crashes right after "Connected", that's the first suspect.
-- The FOV stub is the old mod's, verbatim; reviewed against the dump and looks safe (`t0/t1` unused there, extra `lbu` is redundant).
-- If this app is killed (not closed) while frozen, the camera stays frozen: just relaunch it; it resets the flag.
+## Vblank sync
+The game's VBLANK interrupt handler (`gfxPipeline::VBLANK_int`) increments `gfxFrameCounter` (0x6F4860 in SLUS_213.55) once per
+vblank, whatever the frame rate (30 fps games just see every second tick). The worker follows that counter:
+* **One write per vblank.** It sleeps until ~2.5 ms before the next expected vblank (period measured from the counter itself, so it
+  follows emulation speed), then polls the counter and publishes the newest pose the moment it changes. Follow modes read the racer's
+  matrix in that same step, so the shot is always at the same phase of the game frame.
+* **Game time, not host time.** The UI advances the camera by `vblanks * 1.001/60 s` (`worker::TICK_DT`) instead of egui's frame time, so
+  motion is uniform per game frame, doesn't beat against the monitor refresh rate and slows down with the emulator instead of stuttering.
+* **Atomic pose.** The pose has two buffers (`matrix`, `matrix_b`); the camera stub returns `*ptr_slot`, and the host fills the idle
+  buffer and then flips `ptr_slot` with a single 32-bit store, so the game can't read a half-written matrix.
+* **Fallback.** If the counter isn't advancing (wrong build, emulator paused) the status line says "Vblank sync: off" and every UI frame
+  is written immediately, as before.

@@ -1,5 +1,10 @@
 //! Background thread that owns the PINE connection, so the UI never blocks on I/O.
 //! The UI sends commands; stale `Frame`s are dropped so we always write the newest pose.
+//!
+//! Vblank sync: the worker watches the game's `gfxFrameCounter` (bumped by its VBLANK interrupt) and
+//! publishes the pose exactly once per vblank, right after the counter changes, so the game always sees
+//! one new pose per vblank at a fixed phase instead of whatever the host's clock happened to produce.
+//! If the counter isn't advancing (wrong build, emulator stalled) it falls back to writing every frame.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -15,6 +20,14 @@ use crate::opponents::{self, Link, Racer};
 
 const POLL: Duration = Duration::from_millis(100);
 const RESOLVE_EVERY: Duration = Duration::from_secs(1);
+
+/// One vblank of game time in seconds (NTSC: 60 / 1.001 Hz). The UI advances the camera by
+/// `ticks * TICK_DT` so motion follows emulated time, not the host's clock.
+pub const TICK_DT: f32 = 1.001 / 60.0;
+/// No counter change for this long = not synced (emulator paused / stalled / wrong address).
+const STALL: Duration = Duration::from_millis(100);
+/// Wake this long before the next expected vblank and poll the counter tightly from there.
+const SPIN_MARGIN: Duration = Duration::from_micros(2500);
 
 /// What the UI wants the camera to be this frame.
 /// For the follow modes the UI sends the camera *state* and the worker combines it with a
@@ -51,6 +64,10 @@ pub struct UiState {
     pub target_result: Option<Result<Matrix12, String>>,
     /// The world matrix most recently written to the game (any mode).
     pub last_pose: Option<Matrix12>,
+    /// Vblanks of game time seen since the app started (only advances while the freecam is on).
+    pub vblanks: u64,
+    /// True while the vblank counter is advancing and poses are written once per vblank.
+    pub synced: bool,
 }
 
 #[derive(Default)]
@@ -79,122 +96,238 @@ pub fn spawn(shared: Arc<Shared>, ctx: eframe::egui::Context) -> (UnboundedSende
     (tx, handle)
 }
 
+/// Follows `gfxFrameCounter` so poses can be written once per vblank.
+struct Pacer {
+    last: Option<u32>,
+    last_change: Instant,
+    /// Smoothed time between vblanks as measured on the host (follows emulation speed).
+    period: Duration,
+    ticks: u64,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        Self { last: None, last_change: Instant::now(), period: Duration::from_micros(16_683), ticks: 0 }
+    }
+
+    fn reset(&mut self) {
+        *self = Pacer::new();
+    }
+
+    /// The counter has moved recently, so poses can be paced by it.
+    fn is_synced(&self) -> bool {
+        self.ticks >= 3 && self.last_change.elapsed() < STALL
+    }
+
+    /// How long the worker may block on commands before it must look at the counter again: a coarse
+    /// sleep until just before the next expected vblank, then zero (= tight poll, every iteration is one
+    /// PINE round trip). Timers on Windows can be ~15 ms coarse, hence the spin at the end.
+    fn next_wait(&self) -> Duration {
+        let since = self.last_change.elapsed();
+        if since >= STALL {
+            return Duration::from_millis(5); // emulator paused / counter not moving: slow poll
+        }
+        match self.period.checked_sub(SPIN_MARGIN).and_then(|t| t.checked_sub(since)) {
+            Some(d) if d > Duration::from_millis(1) => d,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Reads the counter. Returns how many vblanks passed since the last call (0 = none yet).
+    async fn poll(&mut self, g: &Game<Pine>) -> Result<u32, String> {
+        let c = g.frame_counter().await.map_err(|e| e.to_string())?;
+        let prev = self.last.replace(c);
+        let Some(prev) = prev else {
+            self.last_change = Instant::now();
+            return Ok(0);
+        };
+        let mut delta = c.wrapping_sub(prev);
+        if delta == 0 {
+            return Ok(0);
+        }
+        if delta > 1000 {
+            delta = 1; // the game reset its counter (e.g. a graphics re-init)
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_change);
+        self.last_change = now;
+        if delta == 1 && dt < STALL {
+            self.period = self.period * 7 / 8 + dt / 8;
+        }
+        self.ticks += delta as u64;
+        Ok(delta)
+    }
+}
+
+/// Resolve the pending pose against the racer's *current* matrix and publish it.
+async fn flush(
+    g: &Game<Pine>,
+    pending: &Option<(Pose, f32)>,
+    poller: &mut Poller,
+    shared: &Shared,
+    armed: &mut bool,
+) -> Result<(), String> {
+    let Some((pose, fov)) = pending else { return Ok(()) };
+    // No matrix (racer not resolved yet / mid-restart) = skip; the game keeps the last pose we wrote.
+    let Some(m) = world_matrix(pose, g, poller).await? else { return Ok(()) };
+    g.set_pose(&m, *fov).await.map_err(|e| e.to_string())?;
+    if !*armed {
+        g.freeze().await.map_err(|e| e.to_string())?;
+        *armed = true;
+        shared.with(|s| s.frozen = true);
+    }
+    shared.with(|s| s.last_pose = Some(m));
+    Ok(())
+}
+
 async fn run(mut rx: UnboundedReceiver<Cmd>, shared: Arc<Shared>, ctx: eframe::egui::Context) {
     let mut game: Option<Game<Pine>> = None;
     let mut enabled = false; // UI wants the freecam on
     let mut armed = false; // game-side flag actually set
     let mut backlog: VecDeque<Cmd> = VecDeque::new();
     let mut poller = Poller::default();
+    let mut pacer = Pacer::new();
+    // Newest pose from the UI. Kept (not consumed) so follow modes are re-evaluated against the
+    // racer's fresh matrix on every vblank even when the UI has sent nothing new.
+    let mut pending: Option<(Pose, f32)> = None;
+    let mut last_repaint = Instant::now();
+    let mut last_synced = false;
 
     loop {
+        // 1. Wait for a command, or for the next moment the vblank counter needs checking.
         let cmd = match backlog.pop_front() {
-            Some(c) => c,
-            None => match tokio::time::timeout(POLL, rx.recv()).await {
-                Ok(Some(c)) => c,
-                Ok(None) => break,
-                Err(_) => {
-                    tick(&mut poller, &mut game, &shared, &mut enabled, &mut armed).await;
-                    ctx.request_repaint();
-                    continue;
+            Some(c) => Some(c),
+            None => {
+                let wait = if enabled && game.is_some() { pacer.next_wait() } else { POLL };
+                match tokio::time::timeout(wait, rx.recv()).await {
+                    Ok(Some(c)) => Some(c),
+                    Ok(None) => break,
+                    Err(_) => None,
                 }
-            },
+            }
         };
 
-        match cmd {
-            Cmd::Connect => {
-                shared.with(|s| s.status = "Connecting…".into());
-                match connect().await {
-                    Ok(g) => {
-                        game = Some(g);
-                        shared.with(|s| {
-                            s.connected = true;
-                            s.status = "Connected, hook installed".into();
-                        });
-                    }
-                    Err(e) => shared.with(|s| {
-                        s.connected = false;
-                        s.status = format!("Connect failed: {e}");
-                    }),
-                }
-            }
-            Cmd::Enable => {
-                let res = match &game {
-                    None => Err("Not connected".to_string()),
-                    Some(g) => wait_for_live_matrix(g).await,
-                };
-                enabled = res.is_ok();
-                shared.with(|s| s.enable_result = Some(res));
-            }
-            Cmd::ReadTarget { slot } => {
-                let res = match &game {
-                    None => Err("Not connected".to_string()),
-                    Some(g) => read_target(g, &poller, slot).await,
-                };
-                shared.with(|s| s.target_result = Some(res));
-            }
-            Cmd::Disable => {
-                enabled = false;
-                if let (true, Some(g)) = (armed, &game) {
-                    if let Err(e) = g.unfreeze().await {
-                        fail(&shared, &mut game, &mut enabled, &mut armed, e.to_string());
-                    }
-                }
-                armed = false;
-                shared.with(|s| {
-                    s.frozen = false;
-                    s.last_pose = None;
-                });
-            }
-            Cmd::Frame { mut pose, mut fov } => {
-                // Coalesce: keep only the newest frame, push other commands back in order.
-                while let Ok(next) = rx.try_recv() {
-                    match next {
-                        Cmd::Frame { pose: p2, fov: f2 } => {
-                            pose = p2;
-                            fov = f2;
+        // 2. Handle the command, if any.
+        let mut frame_arrived = false;
+        if let Some(cmd) = cmd {
+            match cmd {
+                Cmd::Connect => {
+                    shared.with(|s| s.status = "Connecting…".into());
+                    match connect().await {
+                        Ok(g) => {
+                            let note = g.garage_note.clone();
+                            game = Some(g);
+                            shared.with(|s| {
+                                s.connected = true;
+                                s.status = match note {
+                                    None => "Connected, hook installed".into(),
+                                    Some(n) => format!("Connected, hook installed (garage menu hide unavailable: {n})"),
+                                };
+                            });
                         }
-                        other => backlog.push_back(other),
+                        Err(e) => shared.with(|s| {
+                            s.connected = false;
+                            s.status = format!("Connect failed: {e}");
+                        }),
                     }
                 }
-                if !enabled {
-                    continue;
+                Cmd::Enable => {
+                    let res = match &game {
+                        None => Err("Not connected".to_string()),
+                        Some(g) => wait_for_live_matrix(g).await,
+                    };
+                    enabled = res.is_ok();
+                    shared.with(|s| s.enable_result = Some(res));
                 }
-                if let Some(g) = &game {
-                    let r = async {
-                        // Follow modes: read the racer now, build the matrix from it, write it.
-                        // No matrix (racer not resolved yet / mid-restart) = skip this frame;
-                        // the game keeps showing the last pose we wrote.
-                        let Some(m) = world_matrix(&pose, g, &mut poller).await? else {
-                            return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(false);
-                        };
-                        g.set_pose(&m, fov).await?;
-                        if !armed {
-                            g.freeze().await?;
+                Cmd::ReadTarget { slot } => {
+                    let res = match &game {
+                        None => Err("Not connected".to_string()),
+                        Some(g) => read_target(g, &poller, slot).await,
+                    };
+                    shared.with(|s| s.target_result = Some(res));
+                }
+                Cmd::Disable => {
+                    enabled = false;
+                    if let (true, Some(g)) = (armed, &game) {
+                        if let Err(e) = g.unfreeze().await {
+                            fail(&shared, &mut game, &mut enabled, &mut armed, e.to_string());
                         }
-                        shared.with(|s| s.last_pose = Some(m));
-                        Ok(true)
                     }
-                    .await;
-                    match r {
-                        Ok(wrote) => {
-                            if wrote && !armed {
-                                armed = true;
-                                shared.with(|s| s.frozen = true);
+                    armed = false;
+                    shared.with(|s| {
+                        s.frozen = false;
+                        s.last_pose = None;
+                    });
+                }
+                Cmd::Frame { mut pose, mut fov } => {
+                    // Coalesce: keep only the newest frame, push other commands back in order.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            Cmd::Frame { pose: p2, fov: f2 } => {
+                                pose = p2;
+                                fov = f2;
                             }
+                            other => backlog.push_back(other),
                         }
-                        Err(e) => fail(&shared, &mut game, &mut enabled, &mut armed, e.to_string()),
+                    }
+                    if enabled {
+                        pending = Some((pose, fov));
+                        frame_arrived = true;
                     }
                 }
-            }
-            Cmd::Shutdown => {
-                if let Some(g) = &game {
-                    let _ = g.uninstall().await; // best effort: restore original code
+                Cmd::Shutdown => {
+                    if let Some(g) = &game {
+                        let _ = g.uninstall().await; // best effort: restore original code
+                    }
+                    break;
                 }
-                break;
             }
         }
+
+        // 3. Vblank pacing. Poll the counter; on a new vblank (or, while not synced, on a new frame
+        //    from the UI) resolve the pose against the racer's fresh matrix and publish it.
+        if !enabled || game.is_none() {
+            pending = None;
+            pacer.reset();
+        }
+        let mut new_tick = false;
+        let mut err: Option<String> = None;
+        if enabled {
+            if let Some(g) = &game {
+                match pacer.poll(g).await {
+                    Ok(n) => {
+                        if n > 0 {
+                            new_tick = true;
+                            shared.with(|s| s.vblanks += n as u64);
+                        }
+                    }
+                    Err(e) => err = Some(e),
+                }
+                if err.is_none() && (new_tick || (frame_arrived && !pacer.is_synced())) {
+                    if let Err(e) = flush(g, &pending, &mut poller, &shared, &mut armed).await {
+                        err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = err {
+            fail(&shared, &mut game, &mut enabled, &mut armed, e);
+            pending = None;
+            pacer.reset();
+        }
+        let synced = enabled && pacer.is_synced();
+        if synced != last_synced {
+            last_synced = synced;
+            shared.with(|s| s.synced = synced);
+        }
+
+        // 4. Slow housekeeping (racer list, ~10 Hz) and UI wake-ups: right after every vblank, so the UI
+        //    advances the camera by the game time that just passed; otherwise only every POLL.
         tick(&mut poller, &mut game, &shared, &mut enabled, &mut armed).await;
-        ctx.request_repaint();
+        if new_tick || last_repaint.elapsed() >= POLL {
+            last_repaint = Instant::now();
+            ctx.request_repaint();
+        }
     }
 }
 

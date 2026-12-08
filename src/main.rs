@@ -18,7 +18,7 @@ use camera::{Frame3, FreeCam, Input, Matrix12, OrbitCam, RelativeCam};
 use config::Config;
 use keybinds::{Action, Keybinds};
 use opponents::Racer;
-use worker::{Cmd, Pose, Shared};
+use worker::{Cmd, Pose, Shared, TICK_DT};
 
 /// A binding resolved to something egui can query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,6 +140,8 @@ struct App {
     active: bool,
     waiting_seed: bool,
     mouse_captured: bool,
+    /// `UiState::vblanks` at the previous UI frame: the difference is how much game time has passed.
+    last_vblanks: u64,
 }
 
 impl App {
@@ -169,6 +171,7 @@ impl App {
             active: false,
             waiting_seed: false,
             mouse_captured: false,
+            last_vblanks: 0,
         }
     }
 
@@ -504,7 +507,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Pick up results from the worker.
-        let (connected, frozen, status, enable_result, target_result, last_pose, racers) = {
+        let (connected, frozen, status, enable_result, target_result, last_pose, racers, vblanks, synced) = {
             let mut s = self.shared.0.lock().unwrap();
             (
                 s.connected,
@@ -514,8 +517,15 @@ impl eframe::App for App {
                 s.target_result.take(),
                 s.last_pose,
                 s.racers.clone(),
+                s.vblanks,
+                s.synced,
             )
         };
+        // Game time since the previous UI frame, in vblanks. While the worker is locked to the game's
+        // vblank, the camera advances by game time (so it stays smooth at any emulation speed and never
+        // beats against the host's refresh rate); otherwise by the host's frame time.
+        let ticks = vblanks.saturating_sub(self.last_vblanks);
+        self.last_vblanks = vblanks;
         if let Some(res) = enable_result {
             self.waiting_seed = false;
             match res {
@@ -595,7 +605,8 @@ impl eframe::App for App {
                 inp.look = (0.0, 0.0);
             }
             let reset_roll = self.bind(Action::ResetRoll);
-            let (dt, scroll, o) = ctx.input(|i| (i.stable_dt, i.smooth_scroll_delta.y, reset_roll.pressed(i)));
+            let (host_dt, scroll, o) = ctx.input(|i| (i.stable_dt, i.smooth_scroll_delta.y, reset_roll.pressed(i)));
+            let dt = if synced { (ticks as f32 * TICK_DT).min(0.1) } else { host_dt };
             let wheel = scroll != 0.0 && self.mouse_captured;
 
             let pose = match (self.mode, self.target) {
@@ -675,6 +686,9 @@ impl eframe::App for App {
                 }
             }
             ui.label(if frozen { "Game camera: FROZEN (ours)" } else { "Game camera: normal" });
+            if self.active {
+                ui.label(if synced { "Vblank sync: on" } else { "Vblank sync: off (writing every UI frame)" });
+            }
             ui.separator();
 
             ui.horizontal(|ui| {
