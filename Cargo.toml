@@ -5,11 +5,17 @@ edition = "2021"
 description = "Cinematic Club freecam for Midnight Club 3 (PCSX2) over PINE, with an egui UI"
 
 [dependencies]
-eframe = "0.31"
+# Default features trimmed: no accesskit (screen-reader bridge, pulls the AT-SPI/zbus stack on Linux) and no
+# web_screen_reader (wasm only). Kept: bundled fonts, the glow (OpenGL) renderer, and X11 + Wayland on Linux.
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+# Not used directly: listed only so Cargo unifies winit's features. eframe's own default pulled in
+# "winit/default"; this keeps wayland-dlopen (no hard libwayland link at runtime) but drops
+# wayland-csd-adwaita (the GNOME-style title-bar renderer, which drags in tiny-skia + a font rasteriser).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 pine-client = "0.1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-tokio = { version = "1", features = ["rt", "time", "sync", "net"] }
+tokio = { version = "1", features = ["rt", "time", "sync"] }  # "net"/"io-util" come from pine-client
 
 [profile.release]
 opt-level = 3

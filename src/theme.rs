@@ -86,6 +86,6 @@ pub fn visuals() -> egui::Visuals {
 
 /// Install the theme and pin egui to it, so a light OS theme doesn't swap it out.
 pub fn apply(ctx: &egui::Context) {
-    ctx.set_visuals_of(egui::Theme::Dark, visuals());
-    ctx.set_theme(egui::ThemePreference::Dark);
+    //ctx.set_visuals_of(egui::Theme::Dark, visuals());
+    //ctx.set_theme(egui::ThemePreference::Dark);
 }

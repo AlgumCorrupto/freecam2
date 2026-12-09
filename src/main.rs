@@ -132,6 +132,7 @@ struct App {
     /// `config.keys` resolved to egui keys, indexed by `Action::index()`.
     binds: Vec<Bind>,
     keys_open: bool,
+    about_open: bool,
     /// The action waiting for its new key (the dialog is "listening").
     listening: Option<Action>,
     /// A modifier seen while listening for Boost; bound when released without another key.
@@ -145,7 +146,12 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, config: Config, config_path: PathBuf, config_msg: String) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: Config,
+        config_path: PathBuf,
+        config_msg: String,
+    ) -> Self {
         let shared = Arc::new(Shared::default());
         theme::apply(&cc.egui_ctx);
         let (tx, worker) = worker::spawn(shared.clone(), cc.egui_ctx.clone());
@@ -166,6 +172,7 @@ impl App {
             config_msg,
             binds,
             keys_open: false,
+            about_open: false,
             listening: None,
             held_mod: None,
             active: false,
@@ -233,7 +240,13 @@ impl App {
         let held_before = self.held_mod;
         let (res, held) = ctx.input(|i| {
             for ev in &i.events {
-                if let egui::Event::Key { key, pressed: true, repeat: false, .. } = ev {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } = ev
+                {
                     return if *key == Key::Escape {
                         (Listen::Cancel, None)
                     } else {
@@ -285,7 +298,11 @@ impl App {
                         b.label(),
                         self.kn(b)
                     ),
-                    None => format!("{} -> {} (Save settings to keep)", a.label(), keybinds::pretty(&name)),
+                    None => format!(
+                        "{} -> {} (Save settings to keep)",
+                        a.label(),
+                        keybinds::pretty(&name)
+                    ),
                 };
             }
         }
@@ -298,12 +315,14 @@ impl App {
             self.held_mod = None;
             return;
         }
-        let mut open = true;
         let mut click: Option<Action> = None;
         let mut reset_one: Option<Action> = None;
         let mut reset_all = false;
+        let mut close = false;
         let listening = self.listening;
-        egui::Window::new("Keybinds").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::new("keybinds_modal")).show(ctx, |ui| {
+            ui.heading("Keybinds");
+            ui.add_space(4.0);
             ui.small("Click a binding, then press the new key (Esc cancels).\nIf the key is already used, the two actions swap.");
             ui.add_space(4.0);
             egui::Grid::new("keybind_grid").striped(true).num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
@@ -332,12 +351,23 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            if ui.button("Reset all to defaults").clicked() {
-                reset_all = true;
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Reset all to defaults").clicked() {
+                    reset_all = true;
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
             ui.small("Use \"Save settings\" in the main window to write these to the config file.");
         });
-        self.keys_open = open;
+        // Backdrop click / Esc close the dialog (Esc is eaten by `poll_listen` while rebinding, so it
+        // only cancels the rebind in that case).
+        if close || modal.should_close() {
+            self.keys_open = false;
+            self.listening = None;
+            self.held_mod = None;
+        }
         if let Some(a) = click {
             self.listening = Some(a);
             self.held_mod = None;
@@ -352,6 +382,30 @@ impl App {
             self.config.keys = Keybinds::default();
             self.binds = resolve_all(&self.config.keys);
             self.listening = None;
+        }
+    }
+
+    /// The About dialog: a modal, always drawn on top like the Keybinds one.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("about_modal")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.heading("cc-freecam");
+            ui.small(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.add_space(6.0);
+            ui.label(env!("CARGO_PKG_DESCRIPTION"));
+            ui.add_space(6.0);
+            ui.small("Talks to PCSX2 over the PINE protocol. Keep this window focused while flying.");
+            ui.add_space(8.0);
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if close || modal.should_close() {
+            self.about_open = false;
         }
     }
 
@@ -419,13 +473,21 @@ impl App {
             return;
         }
         let n = racers.len() as i32;
-        let cur = self.target.and_then(|t| racers.iter().position(|r| r.slot == t)).unwrap_or(0) as i32;
+        let cur = self
+            .target
+            .and_then(|t| racers.iter().position(|r| r.slot == t))
+            .unwrap_or(0) as i32;
         self.target = Some(racers[(cur + dir).rem_euclid(n) as usize].slot);
     }
 
     /// Apply a mode change / re-anchor now that the target racer's matrix is known.
     /// Every path re-expresses the CURRENT world pose in the new mode, so the view never jumps.
-    fn finish_pending(&mut self, op: Pending, res: Result<Matrix12, String>, last_pose: Option<Matrix12>) {
+    fn finish_pending(
+        &mut self,
+        op: Pending,
+        res: Result<Matrix12, String>,
+        last_pose: Option<Matrix12>,
+    ) {
         let target = res.as_ref().ok().map(Frame3::from_matrix);
         let err = res.err().unwrap_or_default();
         match op {
@@ -507,7 +569,17 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Pick up results from the worker.
-        let (connected, frozen, status, enable_result, target_result, last_pose, racers, vblanks, synced) = {
+        let (
+            connected,
+            frozen,
+            status,
+            enable_result,
+            target_result,
+            last_pose,
+            racers,
+            vblanks,
+            synced,
+        ) = {
             let mut s = self.shared.0.lock().unwrap();
             (
                 s.connected,
@@ -546,8 +618,16 @@ impl eframe::App for App {
         }
 
         // Keep the follow target valid: default to the player, else the first racer.
-        if !racers.is_empty() && !self.target.map_or(false, |t| racers.iter().any(|r| r.slot == t)) {
-            self.target = racers.iter().find(|r| r.is_player).or(racers.first()).map(|r| r.slot);
+        if !racers.is_empty()
+            && !self
+                .target
+                .map_or(false, |t| racers.iter().any(|r| r.slot == t))
+        {
+            self.target = racers
+                .iter()
+                .find(|r| r.is_player)
+                .or(racers.first())
+                .map(|r| r.slot);
         }
         if let Some(res) = target_result {
             if let Some(op) = self.pending.take() {
@@ -558,7 +638,7 @@ impl eframe::App for App {
         if let Some(a) = self.listening {
             self.poll_listen(ctx, a);
         }
-        let typing = ctx.wants_keyboard_input() || self.listening.is_some();
+        let typing = ctx.wants_keyboard_input() || self.listening.is_some() || self.keys_open || self.about_open;
         let toggle = self.bind(Action::Toggle);
         if !typing && ctx.input(|i| toggle.pressed(i)) && connected {
             self.toggle_freecam(ctx);
@@ -600,13 +680,22 @@ impl eframe::App for App {
                 }
             }
 
-            let mut inp = if typing { Input::default() } else { self.gather_input(ctx) };
+            let mut inp = if typing {
+                Input::default()
+            } else {
+                self.gather_input(ctx)
+            };
             if typing {
                 inp.look = (0.0, 0.0);
             }
             let reset_roll = self.bind(Action::ResetRoll);
-            let (host_dt, scroll, o) = ctx.input(|i| (i.stable_dt, i.smooth_scroll_delta.y, reset_roll.pressed(i)));
-            let dt = if synced { (ticks as f32 * TICK_DT).min(0.1) } else { host_dt };
+            let (host_dt, scroll, o) =
+                ctx.input(|i| (i.stable_dt, i.smooth_scroll_delta.y, reset_roll.pressed(i)));
+            let dt = if synced {
+                (ticks as f32 * TICK_DT).min(0.1)
+            } else {
+                host_dt
+            };
             let wheel = scroll != 0.0 && self.mouse_captured;
 
             let pose = match (self.mode, self.target) {
@@ -615,7 +704,8 @@ impl eframe::App for App {
                         self.cam.reset_roll();
                     }
                     if wheel {
-                        self.cam.speed = (self.cam.speed * (1.0 + scroll * self.cam.tune.wheel_speed_step))
+                        self.cam.speed = (self.cam.speed
+                            * (1.0 + scroll * self.cam.tune.wheel_speed_step))
                             .clamp(self.cam.tune.min_speed, self.cam.tune.max_speed);
                     }
                     self.cam.update(dt, &inp);
@@ -626,29 +716,42 @@ impl eframe::App for App {
                         self.orbit.reset_roll();
                     }
                     if wheel {
-                        self.orbit.zoom_by((-scroll * self.orbit.cfg.wheel_zoom_step).exp()); // wheel up = closer
+                        self.orbit
+                            .zoom_by((-scroll * self.orbit.cfg.wheel_zoom_step).exp());
+                        // wheel up = closer
                     }
-                    self.orbit.update(dt, &inp, self.cam.sensitivity, self.cam.smoothing);
+                    self.orbit
+                        .update(dt, &inp, self.cam.sensitivity, self.cam.smoothing);
                     self.cam.fov = self.cam.tune.step_fov(self.cam.fov, inp.fov, dt);
-                    Some(Pose::Orbit { cam: self.orbit.clone(), slot })
+                    Some(Pose::Orbit {
+                        cam: self.orbit.clone(),
+                        slot,
+                    })
                 }
                 (Mode::Relative, Some(slot)) => {
                     if o {
                         self.rel.local.reset_roll();
                     }
                     if wheel {
-                        self.rel.local.speed = (self.rel.local.speed * (1.0 + scroll * self.cam.tune.wheel_speed_step))
+                        self.rel.local.speed = (self.rel.local.speed
+                            * (1.0 + scroll * self.cam.tune.wheel_speed_step))
                             .clamp(self.cam.tune.min_speed, self.cam.tune.max_speed);
                     }
                     self.rel.sync_look(&self.cam);
                     self.rel.update(dt, &inp);
                     self.cam.fov = self.rel.local.fov;
-                    Some(Pose::Relative { cam: self.rel.clone(), slot })
+                    Some(Pose::Relative {
+                        cam: self.rel.clone(),
+                        slot,
+                    })
                 }
                 _ => None, // follow mode but no racer known: leave the camera where it is
             };
             if let Some(pose) = pose {
-                let _ = self.tx.send(Cmd::Frame { pose, fov: self.cam.fov });
+                let _ = self.tx.send(Cmd::Frame {
+                    pose,
+                    fov: self.cam.fov,
+                });
             }
             ctx.request_repaint(); // run at display rate while active
         }
@@ -669,7 +772,7 @@ impl eframe::App for App {
             // The status can be a long error (PINE socket errors etc.), so it gets its own full-width,
             // wrapping line instead of sharing a row with the button.
             let status_text = if !connected && !status.starts_with("Connecting") {
-                egui::RichText::new(&status).color(theme::RED)
+                egui::RichText::new(&status)
             } else {
                 egui::RichText::new(&status)
             };
@@ -762,6 +865,10 @@ impl eframe::App for App {
                 }
                 if ui.button("Keybinds…").clicked() {
                     self.keys_open = true;
+                    self.set_capture(ctx, false);
+                }
+                if ui.button("About…").clicked() {
+                    self.about_open = true;
                     self.set_capture(ctx, false);
                 }
             });
@@ -864,6 +971,7 @@ impl eframe::App for App {
             ui.small(help);
         });
         self.keys_window(ctx);
+        self.about_window(ctx);
     }
 }
 
