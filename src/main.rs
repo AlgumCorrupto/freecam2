@@ -1,3 +1,6 @@
+// Release builds on Windows use the GUI subsystem so no console window opens next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod camera;
 mod config;
 mod game;
@@ -394,11 +397,9 @@ impl App {
         let modal = egui::Modal::new(egui::Id::new("about_modal")).show(ctx, |ui| {
             ui.set_max_width(360.0);
             ui.heading("cc-freecam");
-            ui.small(format!("Version {}", env!("CARGO_PKG_VERSION")));
+            ui.small("By AlgumCorrupto (rato.jpg)");
             ui.add_space(6.0);
             ui.label(env!("CARGO_PKG_DESCRIPTION"));
-            ui.add_space(6.0);
-            ui.small("Talks to PCSX2 over the PINE protocol. Keep this window focused while flying.");
             ui.add_space(8.0);
             if ui.button("Close").clicked() {
                 close = true;
@@ -638,7 +639,10 @@ impl eframe::App for App {
         if let Some(a) = self.listening {
             self.poll_listen(ctx, a);
         }
-        let typing = ctx.wants_keyboard_input() || self.listening.is_some() || self.keys_open || self.about_open;
+        let typing = ctx.wants_keyboard_input()
+            || self.listening.is_some()
+            || self.keys_open
+            || self.about_open;
         let toggle = self.bind(Action::Toggle);
         if !typing && ctx.input(|i| toggle.pressed(i)) && connected {
             self.toggle_freecam(ctx);
