@@ -74,10 +74,33 @@ branch/jump, FOV site must be `lwc1 $f12,0x88($v1)`. Otherwise it refuses.
 Checked against the Remix 213.55 dump: `get_current_camera_pointer` @0x515790 (`lw v0,8(a0)` first, so relocatable),
 `lwc1 $f12,0x88($v1)` @0x31F2A4 in `camViewCS::Draw`, whose `$ra` is already saved (so the FOV `jal` is safe).
 The getter returns `cam+0x40` if byte `cam+0x7C` is non-zero, else `cam+0x10`; the seed read mirrors that.
-Code stubs go in scratch RAM 0x1A0008..0x1A04C8 (the dead crt0 `ENTRYPOINT` code). All data written while the freecam runs
-(pose buffers, flag, FOV, pointers) sits on a separate page, `DATA_BASE` = 0x180000 in `src/game.rs`: RAM below the image
-(both builds link at 0x1A0000) that nothing in the dump addresses, so frequent PINE writes never touch a page that holds compiled
-code. Install refuses to use the page unless it reads as all zeros.
+Code stubs go in scratch RAM 0x1A0008..0x1A04C8 (the dead crt0 `ENTRYPOINT` code).
+
+### Where the freecam's data lives (the game's own allocator)
+The host doesn't pick an address for its data. Everything it writes while the freecam runs (pose buffers, flag, FOV, the saved camera
+object pointer; the `blk` layout in `src/game.rs`, 0xC0 bytes) lives in one block that the *game's allocator* hands out. PINE can't call
+game code, so the camera stub does the call, on the game's own thread:
+
+1. `Game::install` checks the allocator without touching it: `0x1A0E60` (in `Main_void`) must be `jal 0x3B14D0 ; li $a0,0x408`, i.e. a real
+   call of `__builtin_new` (`operator new`; collapsed in the dump, its address follows from `sub_3B14B0` ending at 0x3B14D0), and
+   `memMemoryAllocator::sm_Current` (0x70E500) must hold a heap pointer. Otherwise it refuses and patches nothing.
+2. When the freecam is first enabled, the host sets `REQ = 1` in a 4-word control block (`ctl`, 0x1A0100, with the stubs). The camera stub,
+   the next time the game asks for the camera, sets `REQ = 2`, calls `__builtin_new(0xD0)` (0xC0 + 16 bytes so the host can align the
+   base to 16), stores the result in `RESULT`, sets `REQ = 0` and starts over through the normal path. The call is ABI-clean (16-byte
+   frame, `ra` and `a0` saved), and `__builtin_new` takes the game's memory critical section like any other allocation.
+3. The host reads `RESULT`, checks it is a plausible RAM address, **zeroes the block** (the game fills new allocations with a debug pattern),
+   writes the constants and only then publishes the aligned base in `ctl::BOOT`. All stubs ignore the block while `BOOT` is 0.
+4. Per-vblank PINE writes now go to ordinary heap memory, not to a page that contains compiled code.
+
+The control block is the only fixed data left: `BOOT`, `REQ`, `RESULT` and a magic word, written a handful of times per session.
+
+Lifetime: nothing outside the game can safely call `__builtin_delete`, so the block is never freed (192 bytes). `RESULT` keeps pointing at it,
+so the next run of the tool (also after a crash) re-initialises and reuses it instead of allocating again. A game reset reloads the stub RAM,
+which drops the control block and the heap together, and the next run allocates a fresh block. Before every pose write the host re-reads
+`BOOT`: if a savestate load or reset made it differ from the block the host knows, the host stops and asks you to reconnect instead of
+writing into memory that the game may now own.
+
+Assumption: the block comes from whichever heap is current (`sm_Current`) when the game next draws a camera. During a race, or in the garage, that is the main heap. The game only swaps it around loads (`mcHeap::PushHeap`/`PopHeap`), so enable the freecam once a scene is up, not on a loading screen.
 
 ## Garage menu
 In the garage the right stick orbits the camera and hides the menu: `mcGarage::UpdateCameraRotate` sets the Flash variable

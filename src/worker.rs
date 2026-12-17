@@ -41,8 +41,6 @@ pub enum Pose {
 
 pub enum Cmd {
     Connect,
-    /// Connect even if the data page isn't empty (overwrites it).
-    ConnectForce,
     /// Ask for the game's current camera matrix, to seed the freecam.
     Enable,
     Disable,
@@ -213,10 +211,9 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, shared: Arc<Shared>, ctx: eframe::e
         let mut frame_arrived = false;
         if let Some(cmd) = cmd {
             match cmd {
-                Cmd::Connect | Cmd::ConnectForce => {
-                    let force = matches!(cmd, Cmd::ConnectForce);
+                Cmd::Connect => {
                     shared.with(|s| s.status = "Connecting…".into());
-                    match connect(force).await {
+                    match connect().await {
                         Ok(g) => {
                             let note = g.garage_note.clone();
                             game = Some(g);
@@ -240,7 +237,16 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, shared: Arc<Shared>, ctx: eframe::e
                         Some(g) => wait_for_live_matrix(g).await,
                     };
                     enabled = res.is_ok();
-                    shared.with(|s| s.enable_result = Some(res));
+                    // Say where the game's allocator put our data (handy in PCSX2's memory viewer).
+                    let block = game.as_ref().and_then(|g| g.block_addr()).filter(|_| enabled);
+                    shared.with(|s| {
+                        s.enable_result = Some(res);
+                        if let Some(b) = block {
+                            if !s.status.contains("data block") {
+                                s.status = format!("{} (freecam data block at {b:#x}, from the game's heap)", s.status);
+                            }
+                        }
+                    });
                 }
                 Cmd::ReadTarget { slot } => {
                     let res = match &game {
@@ -370,13 +376,14 @@ async fn read_target(g: &Game<Pine>, poller: &Poller, slot: u32) -> Result<Matri
         .ok_or_else(|| format!("racer #{slot} isn't readable right now"))
 }
 
-async fn connect(force: bool) -> Result<Game<Pine>, Box<dyn std::error::Error + Send + Sync>> {
+async fn connect() -> Result<Game<Pine>, Box<dyn std::error::Error + Send + Sync>> {
     let pine = Pine::connect()?;
-    Game::install_with(pine, Addrs::REMIX, force).await
+    Game::install(pine, Addrs::REMIX).await
 }
 
 async fn wait_for_live_matrix(g: &Game<Pine>) -> Result<Matrix12, String> {
-    // The stub runs every frame; give the game up to ~2 s (e.g. if paused or in a menu).
+    // The stub runs every frame (the first time it also gets the freecam's data block from the game's
+    // allocator, which takes one more frame); give the game up to ~2 s (e.g. if paused or in a menu).
     for _ in 0..200 {
         match g.try_read_live_matrix().await {
             Ok(Some(m)) => return Ok(m),

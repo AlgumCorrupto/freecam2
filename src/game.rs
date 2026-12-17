@@ -11,9 +11,20 @@
 //! Addresses come from the old mod's `Game.cpp` and were checked against the Remix 213.55 dump:
 //! 0x515790 = get_current_camera_pointer, 0x31F2A4 = lwc1 $f12,0x88($v1) in camViewCS::Draw.
 //! Code stubs live in scratch RAM (0x1A0008..0x1A04C8, the dead crt0 ENTRYPOINT code, so it is NOT zero).
-//! All *data* the host writes while the freecam runs (pose buffers, flag, FOV, pointers) lives on its own
-//! 4 KB page, `DATA_BASE`, away from any code: PCSX2's recompiler guards pages that contain compiled code,
-//! so frequent PINE writes into the stub page (which also holds real game code) are best avoided.
+//!
+//! Where the data lives: the host does not pick an address for it. Everything the host writes while the
+//! freecam runs (pose buffers, flag, FOV, pointers: the `blk` layout) sits in one small block that the
+//! *game's own allocator* hands out. PINE can't call game code, so the camera stub does the call: when the
+//! host sets `ctl::REQ` the stub runs `__builtin_new(size)` (the same call `Main_void` makes, on the game's
+//! own thread, from `memMemoryAllocator::sm_Current`) and parks the result in `ctl::RESULT`. The host then
+//! zeroes the block (the allocator fills new memory with a debug pattern) and publishes its address in
+//! `ctl::BOOT`; the stubs ignore the block until `BOOT` is non-zero. The four `ctl` words are the only fixed
+//! addresses left, and they sit with the stubs (they are written a handful of times in a session, never per
+//! frame), so the per-vblank PINE writes go to ordinary heap memory, never to a page that holds code.
+//!
+//! The block is never freed (nothing outside the game can call `__builtin_delete` safely); `ctl::RESULT` keeps
+//! pointing at it, so the next run of this tool reuses it instead of allocating again. A game reset reloads the
+//! stub RAM, which drops `ctl` and the block together, and the next run allocates a fresh one.
 //!
 //! Vblank sync: the game's VBLANK interrupt handler (`gfxPipeline::VBLANK_int`) increments the word
 //! `gfxFrameCounter` (0x6F4860 in SLUS_213.55) once per vblank; `Game::frame_counter` reads it so the
@@ -21,7 +32,7 @@
 //! whatever `ptr_slot` points at, and the host writes the *other* buffer first and then flips the pointer
 //! with one aligned 32-bit store, so the game can never read a half-written matrix.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::camera::{plausible_matrix, Matrix12};
 use crate::mem::{Memory, Result};
@@ -49,23 +60,60 @@ pub const JR_RA: u32 = 0x03E0_0008;
 pub const MTC1_T1_F12: u32 = 0x4489_6000;
 pub const LWC1_F12_0X88_V1: u32 = 0xC46C_0088; // original FOV load
 pub const LW_V1_0X30_V0: u32 = 0x8C43_0030; // original first real instruction of the getter
+/// `li $a0, 0x408`: the delay slot of the `jal __builtin_new` in `Main_void` that we use to check `alloc_fn`.
+pub const LI_A0_0X408: u32 = 0x2404_0408;
 
-pub const fn lui(rt: u32, imm: u32) -> u32 { itype(0x0F, 0, rt, imm) }
-pub const fn ori(rt: u32, rs: u32, imm: u32) -> u32 { itype(0x0D, rs, rt, imm) }
-pub const fn lw(rt: u32, base: u32, off: u32) -> u32 { itype(0x23, base, rt, off) }
-pub const fn lbu(rt: u32, base: u32, off: u32) -> u32 { itype(0x24, base, rt, off) }
-pub const fn sw(rt: u32, base: u32, off: u32) -> u32 { itype(0x2B, base, rt, off) }
-pub const fn beq(rs: u32, rt: u32, off_words: u32) -> u32 { itype(0x04, rs, rt, off_words) }
-pub const fn addiu(rt: u32, rs: u32, imm: u32) -> u32 { itype(0x09, rs, rt, imm) }
-pub const fn sd(rt: u32, base: u32, off: u32) -> u32 { itype(0x3F, base, rt, off) }
-pub const fn ld(rt: u32, base: u32, off: u32) -> u32 { itype(0x37, base, rt, off) }
+pub const fn lui(rt: u32, imm: u32) -> u32 {
+    itype(0x0F, 0, rt, imm)
+}
+pub const fn ori(rt: u32, rs: u32, imm: u32) -> u32 {
+    itype(0x0D, rs, rt, imm)
+}
+pub const fn lw(rt: u32, base: u32, off: u32) -> u32 {
+    itype(0x23, base, rt, off)
+}
+pub const fn lbu(rt: u32, base: u32, off: u32) -> u32 {
+    itype(0x24, base, rt, off)
+}
+pub const fn sw(rt: u32, base: u32, off: u32) -> u32 {
+    itype(0x2B, base, rt, off)
+}
+pub const fn beq(rs: u32, rt: u32, off_words: u32) -> u32 {
+    itype(0x04, rs, rt, off_words)
+}
+pub const fn bne(rs: u32, rt: u32, off_words: u32) -> u32 {
+    itype(0x05, rs, rt, off_words)
+}
+pub const fn addiu(rt: u32, rs: u32, imm: u32) -> u32 {
+    itype(0x09, rs, rt, imm)
+}
+pub const fn sd(rt: u32, base: u32, off: u32) -> u32 {
+    itype(0x3F, base, rt, off)
+}
+pub const fn ld(rt: u32, base: u32, off: u32) -> u32 {
+    itype(0x37, base, rt, off)
+}
 /// `or rd, rs, rt` (MIPS `move rd, rs` when rt = $zero)
-pub const fn or(rd: u32, rs: u32, rt: u32) -> u32 { (rs << 21) | (rt << 16) | (rd << 11) | 0x25 }
-pub const fn j(target: u32) -> u32 { (0x02 << 26) | ((target >> 2) & 0x03FF_FFFF) }
-pub const fn jal(target: u32) -> u32 { (0x03 << 26) | ((target >> 2) & 0x03FF_FFFF) }
+pub const fn or(rd: u32, rs: u32, rt: u32) -> u32 {
+    (rs << 21) | (rt << 16) | (rd << 11) | 0x25
+}
+pub const fn j(target: u32) -> u32 {
+    (0x02 << 26) | ((target >> 2) & 0x03FF_FFFF)
+}
+pub const fn jal(target: u32) -> u32 {
+    (0x03 << 26) | ((target >> 2) & 0x03FF_FFFF)
+}
+/// Branch offset (in words, relative to the delay slot) from the branch at word `from` to word `to`.
+const fn rel(from: u32, to: u32) -> u32 {
+    to.wrapping_sub(from + 1)
+}
 /// Target of a `jal` located in the low 256 MB (all of PS2 RAM), or None if `w` isn't a `jal`.
 pub fn jal_target(w: u32) -> Option<u32> {
-    if w >> 26 == 0x03 { Some((w & 0x03FF_FFFF) << 2) } else { None }
+    if w >> 26 == 0x03 {
+        Some((w & 0x03FF_FFFF) << 2)
+    } else {
+        None
+    }
 }
 
 /// True for anything we must not relocate into a stub (branches, jumps, COP branches).
@@ -79,13 +127,43 @@ pub fn is_control_flow(w: u32) -> bool {
     }
 }
 
-// ---- Addresses ------------------------------------------------------------------------------
-/// Start of the page of EE RAM used for our data. Both builds link the game at 0x1A0000, so RAM below it
-/// (0x100000..0x1A0000, 640 KB) is outside the image and no code in the SLUS_213.55 dump addresses it.
-/// `Game::install` refuses to use the page unless it reads as all zeros, so a clash is reported instead of
-/// corrupting anything. If it ever trips, change this to another 4 KB-aligned page.
-pub const DATA_BASE: u32 = 0x0018_0000;
+// ---- Memory layout --------------------------------------------------------------------------
+/// The block the game's allocator gives us, as offsets from its (16-byte aligned) base.
+pub mod blk {
+    /// Stub writes `*(this+0x30)` (the camera struct) here every call.
+    pub const OBJ: u32 = 0x00;
+    /// Non-zero = the camera stub returns our matrix.
+    pub const FLAG: u32 = 0x04;
+    /// Address of the pose buffer the stub returns while frozen.
+    pub const PTR: u32 = 0x08;
+    pub const FOV: u32 = 0x0C;
+    /// Garage stub remembers here whether it forced RStick to 1 last frame.
+    pub const HIDE: u32 = 0x10;
+    /// Written by the host once the block is initialised; lets a later run recognise (and reuse) it.
+    pub const MAGIC: u32 = 0x14;
+    /// Our 12-float matrix (what the getter returns while frozen).
+    pub const MATRIX: u32 = 0x40;
+    /// Second pose buffer (same layout). The host writes the idle one, then flips `PTR`.
+    pub const MATRIX_B: u32 = 0x80;
+    /// Bytes we use. The request to the allocator is `SIZE + ALIGN` so the base can be aligned up.
+    pub const SIZE: u32 = 0xC0;
+    pub const ALIGN: u32 = 16;
+    pub const MAGIC_VALUE: u32 = 0x4B4C_4246; // "FBLK"
+}
 
+/// The four words of the control block that live with the stubs (offsets from `Addrs::ctl_base`).
+pub mod ctl {
+    /// Address of the live data block, 0 = none. Written by the host only, after it initialised the block.
+    pub const BOOT: u32 = 0x00;
+    /// Host: 1 = "please allocate". Stub: sets 2 while it allocates and 0 when done.
+    pub const REQ: u32 = 0x04;
+    /// What the allocator returned (unaligned base). Written by the stub, kept across runs for reuse.
+    pub const RESULT: u32 = 0x08;
+    pub const MAGIC: u32 = 0x0C;
+    pub const MAGIC_VALUE: u32 = 0x4C54_4346; // "FCTL"
+}
+
+// ---- Addresses ------------------------------------------------------------------------------
 #[derive(Clone, Copy, Debug)]
 pub struct Addrs {
     /// Camera matrix getter. Words [0],[1] get replaced by `j cam_stub; nop`.
@@ -94,19 +172,19 @@ pub struct Addrs {
     pub fov_instr: u32,
     pub cam_stub: u32,
     pub fov_stub: u32,
-    /// Our 12-float matrix (what the getter returns while frozen).
-    pub matrix: u32,
-    /// Second pose buffer (same layout as `matrix`). Host writes the idle one, then flips `ptr_slot`.
-    pub matrix_b: u32,
-    /// Word holding the address of the pose buffer the stub returns while frozen.
-    pub ptr_slot: u32,
     /// `gfxFrameCounter`: bumped by the game's VBLANK interrupt handler, once per vblank.
     pub frame_counter: u32,
-    pub fov_slot: u32,
-    /// Stub writes `*(this+0x30)` (the camera struct) here every call.
-    pub obj_slot: u32,
-    /// Non-zero = return our matrix.
-    pub flag_slot: u32,
+    // ---- the game's allocator ---------------------------------------------------------------
+    /// `__builtin_new(size)`: C++ `operator new`. Takes the memory critical section, then allocates from
+    /// `memMemoryAllocator::sm_Current` (or the game's `datMemoryOpNew` override). Collapsed in the dump;
+    /// the address follows from its neighbours (`sub_3B14B0` ends at 0x3B14D0) and is confirmed by `alloc_site`.
+    pub alloc_fn: u32,
+    /// A call site of `alloc_fn` (verification only): `jal __builtin_new` + `li $a0, 0x408` in `Main_void`.
+    pub alloc_site: u32,
+    /// `memMemoryAllocator::sm_Current` (verification only: must hold a heap pointer, i.e. the game booted).
+    pub alloc_current: u32,
+    /// Start of the four `ctl` words, in the stub RAM.
+    pub ctl_base: u32,
     // ---- garage menu -------------------------------------------------------------------------
     // In the garage, `mcGarage::UpdateCameraRotate` sets the Flash variable "RStick" (1 while the
     // stick orbits the camera, 0 otherwise) on the garage's two flash movies; "RStick"=1 is what hides
@@ -125,8 +203,6 @@ pub struct Addrs {
     pub flash_a: u32,
     pub flash_b: u32,
     pub hide_stub: u32,
-    /// Stub remembers here whether it forced RStick to 1 last frame.
-    pub hide_state: u32,
 }
 
 impl Addrs {
@@ -135,13 +211,11 @@ impl Addrs {
         fov_instr: 0x0031_F2A4,
         cam_stub: 0x001A_0040,
         fov_stub: 0x001A_001C,
-        matrix: DATA_BASE + 0x40,
-        matrix_b: DATA_BASE + 0x80,
-        ptr_slot: DATA_BASE + 0x08,
         frame_counter: 0x006F_4860,
-        fov_slot: DATA_BASE + 0x0C,
-        obj_slot: DATA_BASE,
-        flag_slot: DATA_BASE + 0x04,
+        alloc_fn: 0x003B_14D0,
+        alloc_site: 0x001A_0E60,
+        alloc_current: 0x0070_E500,
+        ctl_base: 0x001A_0100,
         hook_site: 0x0033_71EC,
         set_ctx: 0x0032_0848,
         rstick_str: 0x0065_1580,
@@ -149,74 +223,123 @@ impl Addrs {
         flash_a: 0x14,
         flash_b: 0x18,
         hide_stub: 0x001A_0200,
-        hide_state: DATA_BASE + 0x10,
     };
 }
 
+/// Word indices inside `cam_stub_words` that the branches target.
+const CAM_L_ORIG: u32 = 15;
+const CAM_L_NOBLK: u32 = 17;
+
+/// Runs instead of the first two words of the camera getter (`v0 = a0->8; v1 = v0->0x30`, then it works out the
+/// matrix from `v1`).
+///  * block published, flag clear  -> original path (and the camera object pointer is saved in the block);
+///  * block published, flag set    -> returns `*ptr_slot` (our pose) instead;
+///  * no block yet, `REQ == 1`     -> allocates the block from the game's heap, then starts over;
+///  * no block yet, no request     -> original path.
 pub fn cam_stub_words(a: &Addrs, orig0: u32) -> Vec<u32> {
-    let page = a.obj_slot >> 16;
-    debug_assert_eq!(page, a.flag_slot >> 16);
-    vec![
-        orig0,                                 // 0  relocated first instruction
-        LW_V1_0X30_V0,                         // 1  original [1]
-        lui(AT, page),                         // 2
-        sw(V1, AT, a.obj_slot & 0xFFFF),       // 3  save camera object pointer
-        lw(AT, AT, a.flag_slot & 0xFFFF),      // 4  at = flag
-        beq(AT, ZERO, 5),                      // 5  flag==0 -> word 11 (original path)
-        NOP,                                   // 6
-        lui(V0, a.ptr_slot >> 16),             // 7  frozen: return the published pose buffer
-        lw(V0, V0, a.ptr_slot & 0xFFFF),       // 8  v0 = *ptr_slot
-        JR_RA,                                 // 9
-        NOP,                                   // 10
-        j(a.cam_routine + 8),                  // 11 not frozen: continue original at word [2]
-        NOP,                                   // 12
-    ]
+    let hi = a.ctl_base >> 16;
+    let c = |off: u32| (a.ctl_base + off) & 0xFFFF;
+    debug_assert!(
+        c(0) < 0x8000 && c(0xC) < 0x8000,
+        "ctl words must not need lui carry adjustment"
+    );
+    let words = vec![
+        orig0,                                   // 0  relocated first instruction
+        LW_V1_0X30_V0,                           // 1  original [1]
+        lui(AT, hi),                             // 2
+        lw(AT, AT, c(ctl::BOOT)),                // 3  at = data block (0 = none yet)
+        beq(AT, ZERO, rel(4, CAM_L_NOBLK)),      // 4
+        NOP,                                     // 5
+        sw(V1, AT, blk::OBJ),                    // 6  save camera object pointer
+        lw(AT, AT, blk::FLAG),                   // 7  at = flag
+        beq(AT, ZERO, rel(8, CAM_L_ORIG)),       // 8  flag==0 -> original path
+        NOP,                                     // 9
+        lui(V0, hi),                             // 10 frozen: return the published pose buffer
+        lw(V0, V0, c(ctl::BOOT)),                // 11 v0 = block
+        lw(V0, V0, blk::PTR),                    // 12 v0 = *ptr_slot
+        JR_RA,                                   // 13
+        NOP,                                     // 14
+        j(a.cam_routine + 8),                    // 15 CAM_L_ORIG: continue original at word [2]
+        NOP,                                     // 16
+        lui(AT, hi),                             // 17 CAM_L_NOBLK: has the host asked for a block?
+        lw(AT, AT, c(ctl::REQ)),                 // 18
+        addiu(AT, AT, 0xFFFF),                   // 19 at = req - 1
+        bne(AT, ZERO, rel(20, CAM_L_ORIG)), // 20 req != 1 -> original path (v1 untouched until here)
+        NOP,                                // 21
+        addiu(SP, SP, 0xFFF0),              // 22 -- allocate: frame of 16 bytes --
+        sd(RA, SP, 0),                      // 23
+        sd(A0, SP, 8),                      // 24 the getter's argument, needed again after the call
+        lui(AT, hi),                        // 25
+        addiu(V0, ZERO, 2),                 // 26
+        sw(V0, AT, c(ctl::REQ)),            // 27 req = 2: in progress, nobody asks twice
+        jal(a.alloc_fn),                    // 28 __builtin_new(SIZE + ALIGN)
+        addiu(A0, ZERO, blk::SIZE + blk::ALIGN), // 29 delay slot
+        lui(AT, hi),                        // 30
+        sw(V0, AT, c(ctl::RESULT)),         // 31 result first, then...
+        sw(ZERO, AT, c(ctl::REQ)), // 32 ...req = 0 (so "req == 0 && result == 0" means "never asked")
+        ld(A0, SP, 8),             // 33
+        ld(RA, SP, 0),             // 34
+        j(a.cam_stub),             // 35 start over, now through the plain original path
+        addiu(SP, SP, 0x10),       // 36 delay slot
+    ];
+    debug_assert_eq!(words[CAM_L_ORIG as usize], j(a.cam_routine + 8));
+    debug_assert_eq!(words[CAM_L_NOBLK as usize], lui(AT, hi));
+    words
 }
+
+/// Index of the epilogue in `hide_stub_words`.
+const HIDE_L_EPI: u32 = 26;
 
 /// Runs in place of `jal UpdateCameraRotate`: calls it, then, while the freecam is on, sets "RStick" = 1 on
 /// both garage flash movies (and sets it back to 0 once, right after the freecam turns off).
 /// `ucr` = the original jal target. Frame is 0x20 bytes; `$a0` (the garage `this`) reaches the callee untouched.
 pub fn hide_stub_words(a: &Addrs, ucr: u32) -> Vec<u32> {
-    let page = a.flag_slot >> 16;
-    debug_assert_eq!(page, a.hide_state >> 16);
-    vec![
-        addiu(SP, SP, 0xFFE0),                      // 0
-        sd(RA, SP, 0),                              // 1
-        sd(S0, SP, 8),                              // 2
-        sd(S1, SP, 0x10),                           // 3
-        jal(ucr),                                   // 4  original call
-        or(S0, A0, ZERO),                           // 5  delay slot: s0 = this
-        lui(AT, page),                              // 6
-        lw(S1, AT, a.flag_slot & 0xFFFF),           // 7  s1 = freecam on (0/1)
-        lw(V1, AT, a.hide_state & 0xFFFF),          // 8  v1 = we forced it last frame
-        or(V0, S1, V1),                             // 9
-        beq(V0, ZERO, 12),                          // 10 nothing to do -> word 23
-        NOP,                                        // 11
-        sw(S1, AT, a.hide_state & 0xFFFF),          // 12
-        lw(A0, S0, a.flash_a),                      // 13
-        lui(A1, a.rstick_str >> 16),                // 14
-        ori(A1, A1, a.rstick_str & 0xFFFF),         // 15
-        jal(a.set_ctx),                             // 16
-        or(A2, S1, ZERO),                           // 17 delay slot: value
-        lw(A0, S0, a.flash_b),                      // 18
-        lui(A1, a.rstick_str >> 16),                // 19
-        ori(A1, A1, a.rstick_str & 0xFFFF),         // 20
-        jal(a.set_ctx),                             // 21
-        or(A2, S1, ZERO),                           // 22
-        ld(RA, SP, 0),                              // 23
-        ld(S0, SP, 8),                              // 24
-        ld(S1, SP, 0x10),                           // 25
-        JR_RA,                                      // 26
-        addiu(SP, SP, 0x20),                        // 27 delay slot
-    ]
+    let hi = a.ctl_base >> 16;
+    let boot = (a.ctl_base + ctl::BOOT) & 0xFFFF;
+    let words = vec![
+        addiu(SP, SP, 0xFFE0),              // 0
+        sd(RA, SP, 0),                      // 1
+        sd(S0, SP, 8),                      // 2
+        sd(S1, SP, 0x10),                   // 3
+        jal(ucr),                           // 4  original call
+        or(S0, A0, ZERO),                   // 5  delay slot: s0 = this
+        lui(AT, hi),                        // 6
+        lw(AT, AT, boot),                   // 7  at = data block
+        beq(AT, ZERO, rel(8, HIDE_L_EPI)),  // 8  no block yet -> epilogue
+        NOP,                                // 9
+        lw(S1, AT, blk::FLAG),              // 10 s1 = freecam on (0/1)
+        lw(V1, AT, blk::HIDE),              // 11 v1 = we forced it last frame
+        or(V0, S1, V1),                     // 12
+        beq(V0, ZERO, rel(13, HIDE_L_EPI)), // 13 nothing to do -> epilogue
+        NOP,                                // 14
+        sw(S1, AT, blk::HIDE),              // 15
+        lw(A0, S0, a.flash_a),              // 16
+        lui(A1, a.rstick_str >> 16),        // 17
+        ori(A1, A1, a.rstick_str & 0xFFFF), // 18
+        jal(a.set_ctx),                     // 19
+        or(A2, S1, ZERO),                   // 20 delay slot: value
+        lw(A0, S0, a.flash_b),              // 21
+        lui(A1, a.rstick_str >> 16),        // 22
+        ori(A1, A1, a.rstick_str & 0xFFFF), // 23
+        jal(a.set_ctx),                     // 24
+        or(A2, S1, ZERO),                   // 25
+        ld(RA, SP, 0),                      // 26 HIDE_L_EPI
+        ld(S0, SP, 8),                      // 27
+        ld(S1, SP, 0x10),                   // 28
+        JR_RA,                              // 29
+        addiu(SP, SP, 0x20),                // 30 delay slot
+    ];
+    debug_assert_eq!(words[HIDE_L_EPI as usize], ld(RA, SP, 0));
+    words
 }
 
-/// Same words the old mod used for FOV (kept verbatim; see README "unverified").
+/// Same words the old mod used for FOV (the block is found through `ctl::BOOT` instead of a fixed slot).
+/// Only reachable while frozen, i.e. when the block exists.
 pub fn fov_stub_words(a: &Addrs) -> Vec<u32> {
     vec![
-        lui(T0, a.fov_slot >> 16),
-        ori(T0, T0, a.fov_slot & 0xFFFF),
-        lw(T1, T0, 0),
+        lui(T0, a.ctl_base >> 16),
+        lw(T0, T0, (a.ctl_base + ctl::BOOT) & 0xFFFF),
+        lw(T1, T0, blk::FOV),
         MTC1_T1_F12,
         lbu(V0, S0, 0x48),
         JR_RA,
@@ -234,6 +357,8 @@ pub struct Game<M: Memory> {
     pub garage_note: Option<String>,
     /// Which pose buffer `ptr_slot` currently points at (false = `matrix`, true = `matrix_b`).
     front_is_b: AtomicBool,
+    /// Base of our block in the game's heap. 0 until it has been allocated, initialised and published.
+    block: AtomicU32,
 }
 
 struct GarageCheck {
@@ -243,15 +368,26 @@ struct GarageCheck {
 }
 
 /// `Err(String)` inside = this build doesn't match (not fatal); the outer `Result` is a memory error.
-async fn check_garage<M: Memory>(mem: &M, a: &Addrs) -> Result<std::result::Result<GarageCheck, String>> {
+async fn check_garage<M: Memory>(
+    mem: &M,
+    a: &Addrs,
+) -> Result<std::result::Result<GarageCheck, String>> {
     let site = mem.read_u32(a.hook_site).await?;
     let already = site == jal(a.hide_stub);
-    let orig_site = if already { mem.read_u32(a.hide_stub + 4 * 4).await? } else { site }; // our stub's own `jal ucr`
+    let orig_site = if already {
+        mem.read_u32(a.hide_stub + 4 * 4).await?
+    } else {
+        site
+    }; // our stub's own `jal ucr`
     let Some(ucr) = jal_target(orig_site) else {
-        return Ok(Err(format!("garage hook site {:#x} holds {site:#010x}, not a jal", a.hook_site)));
+        return Ok(Err(format!(
+            "garage hook site {:#x} holds {site:#010x}, not a jal",
+            a.hook_site
+        )));
     };
     if mem.read_u32(a.rstick_str).await? != u32::from_le_bytes(*b"RSti")
-        || mem.read_u32(a.rstick_str + 4).await? & 0x00FF_FFFF != u32::from_le_bytes([b'c', b'k', 0, 0])
+        || mem.read_u32(a.rstick_str + 4).await? & 0x00FF_FFFF
+            != u32::from_le_bytes([b'c', b'k', 0, 0])
     {
         return Ok(Err(format!("no \"RStick\" string at {:#x}", a.rstick_str)));
     }
@@ -260,21 +396,54 @@ async fn check_garage<M: Memory>(mem: &M, a: &Addrs) -> Result<std::result::Resu
         found |= mem.read_u32(a.set_ctx_site + 4 * i).await? == jal(a.set_ctx);
     }
     if !found {
-        return Ok(Err(format!("no call to SetContextVariable ({:#x}) near {:#x}", a.set_ctx, a.set_ctx_site)));
+        return Ok(Err(format!(
+            "no call to SetContextVariable ({:#x}) near {:#x}",
+            a.set_ctx, a.set_ctx_site
+        )));
     }
-    Ok(Ok(GarageCheck { orig_site, ucr, already }))
+    Ok(Ok(GarageCheck {
+        orig_site,
+        ucr,
+        already,
+    }))
+}
+
+/// Is `raw` (what the allocator returned) a block we can use? Returns its 16-byte aligned base.
+fn block_base(raw: u32) -> Result<u32> {
+    // Above the kernel area, and the whole request (SIZE + ALIGN bytes from `raw`) inside the 32 MB of EE RAM.
+    if raw < 0x0010_0000
+        || raw
+            .checked_add(blk::SIZE + blk::ALIGN)
+            .map_or(true, |end| end > 0x0200_0000)
+    {
+        return Err(format!(
+            "the game's allocator returned {raw:#x}, which isn't a usable RAM address"
+        )
+        .into());
+    }
+    Ok((raw + (blk::ALIGN - 1)) & !(blk::ALIGN - 1))
+}
+
+/// Zero the block (the allocator fills new memory with a debug pattern), set its constants and publish it in
+/// `ctl::BOOT`, in that order: the stubs ignore the block until `BOOT` is non-zero.
+async fn init_block<M: Memory>(mem: &M, a: &Addrs, raw: u32) -> Result<u32> {
+    let base = block_base(raw)?;
+    // If a hook from an earlier run is live, take the block out of use first: a zeroed `PTR` would make the
+    // getter return null.
+    mem.write_u32(a.ctl_base + ctl::BOOT, 0).await?;
+    for off in (0..blk::SIZE).step_by(8) {
+        mem.write_u64(base + off, 0).await?;
+    }
+    mem.write_u32(base + blk::MAGIC, blk::MAGIC_VALUE).await?;
+    mem.write_u32(base + blk::PTR, base + blk::MATRIX).await?;
+    mem.write_u32(a.ctl_base + ctl::BOOT, base).await?;
+    Ok(base)
 }
 
 impl<M: Memory> Game<M> {
     /// Verify the game, install the (inactive) hook. Safe to call again after a crash:
     /// an already-installed hook is detected and reused.
     pub async fn install(mem: M, a: Addrs) -> Result<Self> {
-        Self::install_with(mem, a, false).await
-    }
-
-    /// Like `install`, but with `force` the "data page must be empty" check is skipped and whatever
-    /// the page holds gets overwritten (the "Connect anyway" button, for leftovers of a crashed run).
-    pub async fn install_with(mem: M, a: Addrs, force: bool) -> Result<Self> {
         let head = mem.read_u64(a.cam_routine).await?;
         let (w0, w1) = (head as u32, (head >> 32) as u32);
         let fov_word = mem.read_u32(a.fov_instr).await?;
@@ -292,12 +461,41 @@ impl<M: Memory> Game<M> {
                 .into());
             }
             if is_control_flow(w0) {
-                return Err(format!("first instruction {w0:#010x} is a branch/jump; can't relocate it").into());
+                return Err(format!(
+                    "first instruction {w0:#010x} is a branch/jump; can't relocate it"
+                )
+                .into());
             }
             w0
         };
         if fov_word != LWC1_F12_0X88_V1 && fov_word != jal(a.fov_stub) {
-            return Err(format!("FOV instruction at {:#x} is {fov_word:#010x}, unexpected", a.fov_instr).into());
+            return Err(format!(
+                "FOV instruction at {:#x} is {fov_word:#010x}, unexpected",
+                a.fov_instr
+            )
+            .into());
+        }
+
+        // The allocator: `jal __builtin_new ; li $a0, 0x408` must be where the dump says (that ties `alloc_fn`
+        // to a real call), and the game must have booted its heap.
+        let (site, delay) = (
+            mem.read_u32(a.alloc_site).await?,
+            mem.read_u32(a.alloc_site + 4).await?,
+        );
+        if site != jal(a.alloc_fn) || delay != LI_A0_0X408 {
+            return Err(format!(
+                "expected `jal {:#x}` (__builtin_new) at {:#x}, found {site:#010x} {delay:#010x}. Wrong game/build?",
+                a.alloc_fn, a.alloc_site
+            )
+            .into());
+        }
+        let heap = mem.read_u32(a.alloc_current).await?;
+        if !(0x1000..0x0200_0000).contains(&heap) {
+            return Err(format!(
+                "the game's allocator isn't set up (memMemoryAllocator::sm_Current at {:#x} holds {heap:#x}). Is the game booted?",
+                a.alloc_current
+            )
+            .into());
         }
 
         let cam_stub = cam_stub_words(&a, orig0);
@@ -308,25 +506,34 @@ impl<M: Memory> Game<M> {
         // already ours), "RStick" must be where we think, and so must `mcFlash::SetContextVariable`.
         let garage = check_garage(&mem, &a).await?;
 
-        // Our data page must be unused RAM (a previous run of this tool, i.e. `already`, left its own data there).
-        if !already && !force {
-            let page = a.obj_slot & !0xFFF;
-            for off in (0..0x1000u32).step_by(8) {
-                if mem.read_u64(page + off).await? != 0 {
-                    return Err(format!(
-                        "RAM page {page:#x} (freecam data) isn't empty (word at {:#x} is non-zero), so the game uses it. \
-                         Pick another page: DATA_BASE in src/game.rs",
-                        page + off
-                    )
-                    .into());
-                }
+        // Control words: fresh ones, or the ones an earlier run left (it crashed, or it exited and kept its block).
+        let c = a.ctl_base;
+        let mut kept_block = 0;
+        if mem.read_u32(c + ctl::MAGIC).await? == ctl::MAGIC_VALUE {
+            // Make whatever is left over inactive: freecam off, no pending request.
+            let boot = mem.read_u32(c + ctl::BOOT).await?;
+            if boot != 0 && mem.read_u32(boot + blk::MAGIC).await? == blk::MAGIC_VALUE {
+                mem.write_u32(boot + blk::FLAG, 0).await?;
             }
+            if mem.read_u32(c + ctl::REQ).await? == 1 {
+                mem.write_u32(c + ctl::REQ, 0).await?;
+            }
+            kept_block = mem.read_u32(c + ctl::RESULT).await?;
+            if kept_block != 0 && block_base(kept_block).is_err() {
+                mem.write_u32(c + ctl::RESULT, 0).await?; // not something our stub could have got from the allocator
+                kept_block = 0;
+            }
+        } else {
+            mem.write_u32(c + ctl::BOOT, 0).await?;
+            mem.write_u32(c + ctl::REQ, 0).await?;
+            mem.write_u32(c + ctl::RESULT, 0).await?;
+            mem.write_u32(c + ctl::MAGIC, ctl::MAGIC_VALUE).await?;
+        }
+        if fov_word != LWC1_F12_0X88_V1 {
+            mem.write_u32(a.fov_instr, LWC1_F12_0X88_V1).await?; // a crashed run left the FOV override on
         }
 
-        // Make sure we start inactive, then write stubs while nothing can jump to them yet.
-        mem.write_u32(a.flag_slot, 0).await?;
-        mem.write_u32(a.obj_slot, 0).await?;
-        mem.write_u32(a.ptr_slot, a.matrix).await?;
+        // Write stubs while nothing can jump to them yet (a fresh install) / while the old ones do the same job.
         for (i, w) in cam_stub.iter().enumerate() {
             mem.write_u32(a.cam_stub + 4 * i as u32, *w).await?;
         }
@@ -334,14 +541,20 @@ impl<M: Memory> Game<M> {
             mem.write_u32(a.fov_stub + 4 * i as u32, *w).await?;
         }
         if let Ok(g) = &garage {
-            mem.write_u32(a.hide_state, 0).await?;
             for (i, w) in hide_stub_words(&a, g.ucr).iter().enumerate() {
                 mem.write_u32(a.hide_stub + 4 * i as u32, *w).await?;
             }
         }
+        // A block from an earlier run is reused (re-initialised) instead of asking the game for another one.
+        let block = if kept_block != 0 {
+            init_block(&mem, &a, kept_block).await?
+        } else {
+            0
+        };
         if !already {
             // Single aligned 64-bit store: `j stub ; nop`.
-            mem.write_u64(a.cam_routine, (NOP as u64) << 32 | patched_head as u64).await?;
+            mem.write_u64(a.cam_routine, (NOP as u64) << 32 | patched_head as u64)
+                .await?;
         }
         let (orig_site, garage_note) = match garage {
             Ok(g) => {
@@ -352,17 +565,75 @@ impl<M: Memory> Game<M> {
             }
             Err(e) => (None, Some(e)),
         };
-        Ok(Self { mem, a, orig0, orig_site, garage_note, front_is_b: AtomicBool::new(false) })
+        Ok(Self {
+            mem,
+            a,
+            orig0,
+            orig_site,
+            garage_note,
+            front_is_b: AtomicBool::new(false),
+            block: AtomicU32::new(block),
+        })
     }
 
     pub fn mem(&self) -> &M {
         &self.mem
     }
 
+    /// Where the freecam's data block lives in the game's heap, once it has been allocated.
+    pub fn block_addr(&self) -> Option<u32> {
+        Some(self.block.load(Ordering::Relaxed)).filter(|b| *b != 0)
+    }
+
+    /// Non-blocking. Returns the block's base once the game's allocator has handed it out and we published it;
+    /// until then it asks (once) and returns 0. The request is served by the camera stub the next time the
+    /// game asks for the camera, so this needs a scene that is rendering.
+    async fn ensure_block(&self) -> Result<u32> {
+        let b = self.block.load(Ordering::Relaxed);
+        if b != 0 {
+            return Ok(b);
+        }
+        let c = self.a.ctl_base;
+        let raw = self.mem.read_u32(c + ctl::RESULT).await?;
+        if raw != 0 {
+            let base = init_block(&self.mem, &self.a, raw).await?;
+            self.block.store(base, Ordering::Relaxed);
+            return Ok(base);
+        }
+        // REQ is 2 while the stub is inside the allocator and the stub stores RESULT before it clears REQ, so
+        // "REQ == 0 and still no RESULT" really means nobody asked yet. (One read, a write only when needed:
+        // this runs every few ms and `c` is on a page with code.)
+        if self.mem.read_u32(c + ctl::REQ).await? == 0
+            && self.mem.read_u32(c + ctl::RESULT).await? == 0
+        {
+            self.mem.write_u32(c + ctl::REQ, 1).await?;
+        }
+        Ok(0)
+    }
+
+    /// Our block's base, checked against the published pointer: if a savestate was loaded or the game reset
+    /// since, the stub RAM no longer points at it, and what is at that address now belongs to the game.
+    async fn live_block(&self) -> Result<u32> {
+        let b = self.block.load(Ordering::Relaxed);
+        if b == 0 {
+            return Err("the freecam's data block hasn't been allocated yet".into());
+        }
+        if self.mem.read_u32(self.a.ctl_base + ctl::BOOT).await? != b {
+            return Err(
+                "the freecam's block in the game's heap is gone (savestate loaded or game reset?). Reconnect.".into(),
+            );
+        }
+        Ok(b)
+    }
+
     /// Non-blocking: has the stub run yet? Returns the matrix the game is using right now.
     /// Mirrors the original getter: `v0 = byte[cam+0x7C] != 0 ? cam+0x40 : cam+0x10`.
     pub async fn try_read_live_matrix(&self) -> Result<Option<Matrix12>> {
-        let cam = self.mem.read_u32(self.a.obj_slot).await?;
+        let base = self.ensure_block().await?;
+        if base == 0 {
+            return Ok(None);
+        }
+        let cam = self.mem.read_u32(base + blk::OBJ).await?;
         if cam == 0 {
             return Ok(None);
         }
@@ -387,371 +658,56 @@ impl<M: Memory> Game<M> {
 
     /// Our matrix + FOV, published atomically: the idle buffer is filled first and `ptr_slot` is flipped
     /// last with a single 32-bit store, so the game sees either the old pose or the new one, never a mix.
-    /// 6 + 1 + 1 round trips.
+    /// 1 + 6 + 1 + 1 round trips (the first checks the block is still the one the stubs use).
     pub async fn set_pose(&self, m: &Matrix12, fov: f32) -> Result<()> {
+        let block = self.live_block().await?;
         let to_b = !self.front_is_b.load(Ordering::Relaxed);
-        let base = if to_b { self.a.matrix_b } else { self.a.matrix };
+        let base = block + if to_b { blk::MATRIX_B } else { blk::MATRIX };
         for i in 0..6usize {
             let v = (m[2 * i].to_bits() as u64) | ((m[2 * i + 1].to_bits() as u64) << 32);
             self.mem.write_u64(base + 8 * i as u32, v).await?;
         }
-        self.mem.write_u32(self.a.fov_slot, fov.to_bits()).await?;
-        self.mem.write_u32(self.a.ptr_slot, base).await?;
+        self.mem.write_u32(block + blk::FOV, fov.to_bits()).await?;
+        self.mem.write_u32(block + blk::PTR, base).await?;
         self.front_is_b.store(to_b, Ordering::Relaxed);
         Ok(())
     }
 
     /// Call after `set_pose` so the first frame already holds valid data.
     pub async fn freeze(&self) -> Result<()> {
-        self.mem.write_u32(self.a.flag_slot, 1).await?;
-        self.mem.write_u32(self.a.fov_instr, jal(self.a.fov_stub)).await
+        let block = self.live_block().await?;
+        self.mem.write_u32(block + blk::FLAG, 1).await?;
+        self.mem
+            .write_u32(self.a.fov_instr, jal(self.a.fov_stub))
+            .await
     }
 
     pub async fn unfreeze(&self) -> Result<()> {
-        self.mem.write_u32(self.a.flag_slot, 0).await?;
+        // Only touch the block while the stubs still point at it; the FOV code goes back either way.
+        let b = self.block.load(Ordering::Relaxed);
+        if b != 0 && self.mem.read_u32(self.a.ctl_base + ctl::BOOT).await? == b {
+            self.mem.write_u32(b + blk::FLAG, 0).await?;
+        }
         self.mem.write_u32(self.a.fov_instr, LWC1_F12_0X88_V1).await
     }
 
-    /// Put the original code back (also unfreezes), then zero our data slots so the next run finds the
-    /// page empty. Stubs stay in RAM, harmless: nothing jumps to them any more.
+    /// Put the original code back (also unfreezes) and retire the block pointer, so the stubs, which nothing
+    /// jumps to any more, would ignore the block too. The block itself stays allocated (see the module docs)
+    /// and `ctl::RESULT` keeps pointing at it, so the next run reuses it.
     pub async fn uninstall(&self) -> Result<()> {
         self.unfreeze().await?;
         if let Some(site) = self.orig_site {
             self.mem.write_u32(self.a.hook_site, site).await?;
         }
         self.mem
-            .write_u64(self.a.cam_routine, (LW_V1_0X30_V0 as u64) << 32 | self.orig0 as u64)
+            .write_u64(
+                self.a.cam_routine,
+                (LW_V1_0X30_V0 as u64) << 32 | self.orig0 as u64,
+            )
             .await?;
-        self.clear_data().await
-    }
-
-    /// Zero everything this tool keeps on its data page (slots + both pose buffers).
-    async fn clear_data(&self) -> Result<()> {
-        let a = &self.a;
-        let end = [a.matrix + 48, a.matrix_b + 48, a.obj_slot + 4, a.flag_slot + 4, a.ptr_slot + 4, a.fov_slot + 4, a.hide_state + 4]
-            .into_iter()
-            .max()
-            .unwrap();
-        let start = a.obj_slot & !0xFFF; // the page base (DATA_BASE)
-        let mut addr = start;
-        while addr < end {
-            self.mem.write_u64(addr, 0).await?;
-            addr += 8;
-        }
-        Ok(())
+        self.mem.write_u32(self.a.ctl_base + ctl::BOOT, 0).await
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-    fn block_on<F: Future>(f: F) -> F::Output {
-        fn noop(_: *const ()) {}
-        fn clone(_: *const ()) -> RawWaker { RawWaker::new(std::ptr::null(), &VT) }
-        static VT: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-        let w = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VT)) };
-        let mut cx = Context::from_waker(&w);
-        let mut f = pin!(f);
-        loop {
-            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-                return v;
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct Ram(RefCell<HashMap<u32, u32>>);
-    impl Memory for &Ram {
-        async fn read_u32(&self, a: u32) -> Result<u32> { Ok(*self.0.borrow().get(&a).unwrap_or(&0)) }
-        async fn write_u32(&self, a: u32, v: u32) -> Result<()> { self.0.borrow_mut().insert(a, v); Ok(()) }
-        async fn read_u64(&self, a: u32) -> Result<u64> {
-            assert_eq!(a % 8, 0, "u64 access must be aligned for atomicity");
-            Ok(self.read_u32(a).await? as u64 | (self.read_u32(a + 4).await? as u64) << 32)
-        }
-        async fn write_u64(&self, a: u32, v: u64) -> Result<()> {
-            assert_eq!(a % 8, 0, "u64 access must be aligned for atomicity");
-            self.write_u32(a, v as u32).await?;
-            self.write_u32(a + 4, (v >> 32) as u32).await
-        }
-    }
-
-    fn fresh(orig0: u32) -> Ram {
-        let r = Ram::default();
-        let a = Addrs::REMIX;
-        r.0.borrow_mut().insert(a.cam_routine, orig0);
-        r.0.borrow_mut().insert(a.cam_routine + 4, LW_V1_0X30_V0);
-        r.0.borrow_mut().insert(a.fov_instr, LWC1_F12_0X88_V1);
-        // garage menu: call site, "RStick", a call to SetContextVariable
-        r.0.borrow_mut().insert(a.hook_site, jal(UCR));
-        r.0.borrow_mut().insert(a.rstick_str, u32::from_le_bytes(*b"RSti"));
-        r.0.borrow_mut().insert(a.rstick_str + 4, u32::from_le_bytes([b'c', b'k', 0, 0]));
-        r.0.borrow_mut().insert(a.set_ctx_site + 4, jal(a.set_ctx));
-        r
-    }
-    const UCR: u32 = 0x0033_66E0;
-
-    #[test]
-    fn encoders_match_the_old_mods_constants() {
-        assert_eq!(lui(V0, 0x1A), 0x3C02_001A);
-        assert_eq!(ori(V0, V0, 0x150), 0x3442_0150);
-        assert_eq!(lw(V1, V0, 0x30), LW_V1_0X30_V0);
-        assert_eq!(lui(T0, 0x1A), 0x3C08_001A);
-        assert_eq!(ori(T0, T0, 0x190), 0x3508_0190);
-        assert_eq!(lw(T1, T0, 0), 0x8D09_0000);
-        assert_eq!(lbu(V0, S0, 0x48), 0x9202_0048);
-        assert_eq!(jal(0x001A_001C), 0x0C06_8007);
-        assert_eq!(j(0x001A_0040), 0x0806_8010);
-        assert_eq!(sw(V1, AT, 0xF0), 0xAC23_00F0);
-        assert_eq!(lw(AT, AT, 0xF4), 0x8C21_00F4);
-        assert_eq!(beq(AT, ZERO, 5), 0x1020_0005);
-    }
-
-    #[test]
-    fn stub_jump_back_targets_original_word_two() {
-        let a = Addrs::REMIX;
-        let w = cam_stub_words(&a, 0x1234_5678);
-        assert_eq!(w[11], j(0x0051_5798));
-        // frozen path returns *ptr_slot (lui v0,0x18 ; lw v0,8(v0))
-        assert_eq!(w[7], lui(V0, 0x18));
-        assert_eq!(w[8], lw(V0, V0, 0x08));
-        assert_eq!(w[8], 0x8C42_0008);
-        // beq at word 5, delay slot word 6, +5 words -> word 11
-        assert_eq!(5 + 1 + 5, 11);
-    }
-
-    #[test]
-    fn install_patches_once_and_unfreeze_never_touches_code_head() {
-        let ram = fresh(0x8C82_0008);
-        let a = Addrs::REMIX;
-        let g = block_on(Game::install(&ram, a)).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.cam_routine)).unwrap(), j(a.cam_stub));
-        assert_eq!(block_on((&ram).read_u32(a.cam_routine + 4)).unwrap(), NOP);
-        assert_eq!(block_on((&ram).read_u32(a.cam_stub)).unwrap(), 0x8C82_0008);
-        block_on(g.freeze()).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.flag_slot)).unwrap(), 1);
-        assert_eq!(block_on((&ram).read_u32(a.fov_instr)).unwrap(), jal(a.fov_stub));
-        block_on(g.unfreeze()).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.cam_routine)).unwrap(), j(a.cam_stub));
-        assert_eq!(block_on((&ram).read_u32(a.fov_instr)).unwrap(), LWC1_F12_0X88_V1);
-        block_on(g.uninstall()).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.cam_routine)).unwrap(), 0x8C82_0008);
-        assert_eq!(block_on((&ram).read_u32(a.cam_routine + 4)).unwrap(), LW_V1_0X30_V0);
-    }
-
-    #[test]
-    fn encoders_for_the_garage_stub() {
-        assert_eq!(addiu(SP, SP, 0xFFE0), 0x27BD_FFE0);
-        assert_eq!(addiu(SP, SP, 0x20), 0x27BD_0020);
-        assert_eq!(sd(RA, SP, 0), 0xFFBF_0000);
-        assert_eq!(sd(S0, SP, 8), 0xFFB0_0008);
-        assert_eq!(ld(RA, SP, 0), 0xDFBF_0000);
-        assert_eq!(or(S0, A0, ZERO), 0x0080_8025);
-        assert_eq!(or(A2, S1, ZERO), 0x0220_3025);
-        assert_eq!(jal_target(jal(0x0032_0848)), Some(0x0032_0848));
-        assert_eq!(jal_target(0x8C43_0030), None);
-    }
-
-    #[test]
-    fn garage_hook_is_installed_chained_to_the_original_and_removed() {
-        let ram = fresh(0x8C82_0008);
-        let a = Addrs::REMIX;
-        let g = block_on(Game::install(&ram, a)).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.hook_site)).unwrap(), jal(a.hide_stub));
-        let w = hide_stub_words(&a, UCR);
-        for (i, x) in w.iter().enumerate() {
-            assert_eq!(block_on((&ram).read_u32(a.hide_stub + 4 * i as u32)).unwrap(), *x);
-        }
-        assert_eq!(w[4], jal(UCR)); // calls the original function first
-        assert_eq!(w[16], jal(a.set_ctx));
-        assert_eq!(w[21], jal(a.set_ctx));
-        // beq at word 10 skips to the epilogue at word 23
-        assert_eq!(w[10], beq(V0, ZERO, 12));
-        assert_eq!(10 + 1 + 12, 23);
-        assert_eq!(w[23], ld(RA, SP, 0));
-        // reinstalling after a crash reuses the stub and keeps the real original target
-        let g2 = block_on(Game::install(&ram, a)).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.hook_site)).unwrap(), jal(a.hide_stub));
-        assert_eq!(hide_stub_words(&a, UCR), w);
-        block_on(g2.uninstall()).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.hook_site)).unwrap(), jal(UCR));
-        drop(g);
-    }
-
-    #[test]
-    fn garage_mismatch_is_not_fatal_and_leaves_the_game_alone() {
-        let a = Addrs::REMIX;
-        for which in 0..3 {
-            let ram = fresh(0x8C82_0008);
-            match which {
-                0 => block_on((&ram).write_u32(a.hook_site, 0)).unwrap(),
-                1 => block_on((&ram).write_u32(a.rstick_str, 0)).unwrap(),
-                _ => block_on((&ram).write_u32(a.set_ctx_site + 4, 0)).unwrap(),
-            }
-            let before = block_on((&ram).read_u32(a.hook_site)).unwrap();
-            let g = block_on(Game::install(&ram, a)).unwrap();
-            assert!(g.garage_note.is_some());
-            assert_eq!(block_on((&ram).read_u32(a.hook_site)).unwrap(), before);
-            assert_eq!(block_on((&ram).read_u32(a.cam_routine)).unwrap(), j(a.cam_stub)); // camera hook still there
-            block_on(g.uninstall()).unwrap();
-            assert_eq!(block_on((&ram).read_u32(a.hook_site)).unwrap(), before);
-        }
-    }
-
-    #[test]
-    fn reinstall_after_a_crash_reuses_the_existing_hook() {
-        let ram = fresh(0x8C82_0008);
-        let a = Addrs::REMIX;
-        let _ = block_on(Game::install(&ram, a)).unwrap();
-        block_on((&ram).write_u32(a.flag_slot, 1)).unwrap(); // tool died while frozen
-        let g = block_on(Game::install(&ram, a)).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.flag_slot)).unwrap(), 0);
-        block_on(g.uninstall()).unwrap();
-        assert_eq!(block_on((&ram).read_u32(a.cam_routine)).unwrap(), 0x8C82_0008);
-    }
-
-    #[test]
-    fn refuses_wrong_build_and_branchy_first_instruction() {
-        let ram = Ram::default();
-        assert!(block_on(Game::install(&ram, Addrs::REMIX)).is_err());
-        let ram = fresh(0x1000_0003); // b +3
-        assert!(block_on(Game::install(&ram, Addrs::REMIX)).is_err());
-    }
-
-    #[test]
-    fn stubs_sit_in_crt0_and_data_lives_on_its_own_page() {
-        let a = Addrs::REMIX;
-        let mut code = vec![
-            (a.cam_stub, cam_stub_words(&a, 0).len() as u32 * 4),
-            (a.fov_stub, fov_stub_words(&a).len() as u32 * 4),
-            (a.hide_stub, hide_stub_words(&a, 0).len() as u32 * 4),
-        ];
-        code.sort();
-        for (s, n) in &code {
-            assert!(*s >= 0x1A_0008 && s + n <= 0x1A_04C8, "{s:#x}");
-        }
-        let mut data = vec![
-            (a.obj_slot, 4),
-            (a.flag_slot, 4),
-            (a.ptr_slot, 4),
-            (a.fov_slot, 4),
-            (a.hide_state, 4),
-            (a.matrix, 48),
-            (a.matrix_b, 48),
-        ];
-        data.sort();
-        for w in data.windows(2) {
-            assert!(w[0].0 + w[0].1 <= w[1].0, "overlap {:?}", w);
-        }
-        let page = DATA_BASE >> 12;
-        for (s, n) in &data {
-            assert_eq!(s >> 12, page, "{s:#x} outside the data page");
-            assert_eq!((s + n - 1) >> 12, page);
-        }
-        assert_eq!(a.matrix % 8, 0);
-        assert_eq!(a.matrix_b % 8, 0);
-        // the data page must not be a page that holds code (stubs or the game's own)
-        for (s, n) in &code {
-            assert_ne!(s >> 12, page);
-            assert_ne!((s + n - 1) >> 12, page);
-        }
-        assert_ne!(page, 0x1A0);
-        // all the stubs' lui/lw pairs assume obj/flag/ptr/hide_state share one 64 KB half
-        assert_eq!(a.obj_slot >> 16, a.flag_slot >> 16);
-        assert_eq!(a.obj_slot >> 16, a.ptr_slot >> 16);
-        assert_eq!(a.flag_slot >> 16, a.hide_state >> 16);
-    }
-
-    #[test]
-    fn install_refuses_a_data_page_that_is_in_use_but_reuses_its_own() {
-        let a = Addrs::REMIX;
-        let ram = fresh(0x8C82_0008);
-        block_on((&ram).write_u32(DATA_BASE + 0x200, 0xDEAD_BEEF)).unwrap(); // something else lives here
-        let err = block_on(Game::install(&ram, a)).err().expect("must refuse");
-        assert!(err.to_string().contains("isn't empty"), "{err}");
-        // nothing was patched
-        assert_eq!(block_on((&ram).read_u32(a.cam_routine)).unwrap(), 0x8C82_0008);
-
-        // after our own install the page is no longer empty, which must not block a re-install
-        let ram = fresh(0x8C82_0008);
-        let _ = block_on(Game::install(&ram, a)).unwrap();
-        assert!(block_on(Game::install(&ram, a)).is_ok());
-    }
-
-    #[test]
-    fn uninstall_leaves_the_data_page_empty_and_force_skips_the_check() {
-        let a = Addrs::REMIX;
-        let ram = fresh(0x8C82_0008);
-        let g = block_on(Game::install(&ram, a)).unwrap();
-        block_on((&ram).write_u32(a.obj_slot, 0x0100_0000)).unwrap(); // the stub stores the camera pointer
-        block_on(g.set_pose(&[1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 2., 3.], 40.0)).unwrap();
-        block_on(g.uninstall()).unwrap();
-        // a fresh run after a clean exit is not refused
-        assert!(block_on(Game::install(&ram, a)).is_ok());
-
-        // leftovers of a crashed run (no uninstall, code already restored) are refused...
-        let ram = fresh(0x8C82_0008);
-        block_on((&ram).write_u32(a.obj_slot, 0x0100_0000)).unwrap();
-        let err = block_on(Game::install(&ram, a)).err().expect("must refuse");
-        assert!(err.to_string().contains("isn't empty"), "{err}");
-        // ...unless forced
-        assert!(block_on(Game::install_with(&ram, a, true)).is_ok());
-        assert_eq!(block_on((&ram).read_u32(a.obj_slot)).unwrap(), 0);
-    }
-
-    #[test]
-    fn pose_is_double_buffered_and_the_pointer_flips_last() {
-        let ram = fresh(0x8C82_0008);
-        let a = Addrs::REMIX;
-        let g = block_on(Game::install(&ram, a)).unwrap();
-        let rd = |x: u32| block_on((&ram).read_u32(x)).unwrap();
-        assert_eq!(rd(a.ptr_slot), a.matrix);
-        let m1: Matrix12 = [1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 2., 3.];
-        let m2: Matrix12 = [1., 0., 0., 0., 1., 0., 0., 0., 1., 4., 5., 6.];
-        block_on(g.set_pose(&m1, 40.0)).unwrap();
-        assert_eq!(rd(a.ptr_slot), a.matrix_b); // first pose goes to the idle buffer B
-        assert_eq!(f32::from_bits(rd(a.matrix_b + 36)), 1.0);
-        block_on(g.set_pose(&m2, 41.0)).unwrap();
-        assert_eq!(rd(a.ptr_slot), a.matrix); // then A, while B (still holding m1) stays intact
-        assert_eq!(f32::from_bits(rd(a.matrix_b + 36)), 1.0);
-        assert_eq!(f32::from_bits(rd(a.matrix + 36)), 4.0);
-        assert_eq!(f32::from_bits(rd(a.fov_slot)), 41.0);
-    }
-
-    #[test]
-    fn frame_counter_reads_the_vblank_word() {
-        let ram = fresh(0x8C82_0008);
-        let a = Addrs::REMIX;
-        let g = block_on(Game::install(&ram, a)).unwrap();
-        block_on((&ram).write_u32(a.frame_counter, 1234)).unwrap();
-        assert_eq!(block_on(g.frame_counter()).unwrap(), 1234);
-    }
-
-    #[test]
-    fn live_matrix_follows_the_original_getters_flag_byte() {
-        let ram = fresh(0x8C82_0008);
-        let a = Addrs::REMIX;
-        let g = block_on(Game::install(&ram, a)).unwrap();
-        assert!(block_on(g.try_read_live_matrix()).unwrap().is_none());
-        let cam = 0x0100_0000u32;
-        block_on((&ram).write_u32(a.obj_slot, cam)).unwrap();
-        let put = |base: u32, ident: &[f32; 12]| {
-            for (i, v) in ident.iter().enumerate() {
-                block_on((&ram).write_u32(base + 4 * i as u32, v.to_bits())).unwrap();
-            }
-        };
-        let m40: [f32; 12] = [1., 0., 0., 0., 1., 0., 0., 0., 1., 5., 6., 7.];
-        let m10: [f32; 12] = [1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 2., 3.];
-        put(cam + 0x40, &m40);
-        put(cam + 0x10, &m10);
-        block_on((&ram).write_u32(cam + 0x7C, 1)).unwrap();
-        assert_eq!(block_on(g.try_read_live_matrix()).unwrap().unwrap(), m40);
-        block_on((&ram).write_u32(cam + 0x7C, 0)).unwrap();
-        assert_eq!(block_on(g.try_read_live_matrix()).unwrap().unwrap(), m10);
-    }
-}
+mod tests;
