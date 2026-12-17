@@ -36,6 +36,7 @@ fn plausible_ptr(p: u32) -> bool {
 pub struct Link {
     pub slot: u32,
     pub is_player: bool,
+    pub car: u32,
     pub instance: u32,
 }
 
@@ -83,7 +84,7 @@ pub async fn resolve<M: Memory>(mem: &M) -> Result<Vec<Link>> {
         if links.iter().any(|l| l.instance == inst) {
             continue;
         }
-        links.push(Link { slot, is_player: slot < player_slots, instance: inst });
+        links.push(Link { slot, is_player: slot < player_slots, car, instance: inst });
     }
     Ok(links)
 }

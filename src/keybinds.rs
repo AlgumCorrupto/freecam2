@@ -63,9 +63,11 @@ actions! {
     ModeFree,          mode_free,           "Free mode",             "Modes",    "Num1";
     ModeOrbit,         mode_orbit,          "Orbit mode",            "Modes",    "Num2";
     ModeRelative,      mode_relative,       "Relative mode",         "Modes",    "Num3";
+    ModeTripod,        mode_tripod,         "Tripod mode",           "Modes",    "Num4";
     PrevRacer,         prev_racer,          "Previous racer",        "Racer",    "OpenBracket";
     NextRacer,         next_racer,          "Next racer",            "Racer",    "CloseBracket";
     RotateWithVehicle, rotate_with_vehicle, "Rotate with vehicle",   "Racer",    "G";
+    PlaceRacer,        place_racer,         "Place racer at camera", "Racer",    "V";
 }
 
 /// Is `name` a legal binding for `action`? `key_ok` says whether a non-modifier name is a real key.

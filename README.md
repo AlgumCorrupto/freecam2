@@ -38,7 +38,7 @@ Unknown names, duplicates and `Escape` (reserved) are repaired on load.
 without moving the camera.
 
 ## Camera modes (ported from the Cinematic Club DLL)
-Switch with **1 / 2 / 3** or the buttons. **[** and **]** (or the arrows / the Racers list) pick which racer Orbit and
+Switch with **1 / 2 / 3 / 4** or the buttons. **[** and **]** (or the arrows / the Racers list) pick which racer Orbit and
 Relative follow; it defaults to the player. Switching modes never makes the view jump: the current pose is re-expressed
 in the new mode.
 
@@ -47,6 +47,11 @@ in the new mode.
 | **Free** | the original freecam | as above |
 | **Orbit** (`OrbitCam`) | sits on a sphere around the racer and always looks at it; stays world-aligned while the car turns | mouse orbits, W/S or wheel = distance, Q/E roll, O reset roll, Z/X FOV; sliders for distance and look-at height |
 | **Relative** (`ParentedCam`) | a freecam whose pose is stored in the racer's own space, so it rides along | same as Free. **G** (or checkbox) = rotate with vehicle: on = the shot turns/banks with the car, off = only the position follows and the axes stay world-aligned. "Reset to chase position" = 2 up / 6 behind |
+| **Tripod** | stays where it was planted and turns to keep the racer in view (switching to it plants it at the current spot) | Q/E roll, O reset roll, Z/X FOV, look-at height slider |
+
+*Currently disabled (`PLACE_RACER_ENABLED` in `src/main.rs`).* In **Free** mode, **V** (or "Place racer here") moves the selected racer to the camera, facing where you look. The game's own
+`mcCarSim::Reposition` does it (called from a stub on the game's thread), so the car snaps to the ground if it is close,
+otherwise it drops from where the camera is, and it starts with zero speed.
 
 Differences vs the DLL: orbit elevation is clamped to ±89° (the DLL could flip over the pole), orbit zoom is exponential
 (1..300 units instead of 1..50), orbit/relative share the freecam's mouse sensitivity, smoothing and FOV, entering Relative

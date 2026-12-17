@@ -92,6 +92,10 @@ fn run(ram: &Ram, cpu: &mut Cpu, stops: &[u32], host: &mut dyn FnMut(u32, &mut C
             0 => match w & 0x3F {
                 0x00 => assert_eq!(w, 0, "only nop is supported"),
                 0x08 => br = Some(cpu.r[rs] as u32),
+                0x09 => {
+                    br = Some(cpu.r[rs] as u32);
+                    cpu.r[rd] = (pc + 8) as u64;
+                }
                 0x25 => cpu.r[rd] = cpu.r[rs] | cpu.r[rt],
                 f => panic!("unsupported SPECIAL {f:#x} at {pc:#x}"),
             },
@@ -118,6 +122,7 @@ fn run(ram: &Ram, cpu: &mut Cpu, stops: &[u32], host: &mut dyn FnMut(u32, &mut C
                 cpu.r[rt] = sext(ram.rd(ea) as i32)
             }
             0x24 => cpu.r[rt] = ((ram.rd(ea & !3) >> (8 * (ea & 3))) & 0xFF) as u64,
+            0x25 => cpu.r[rt] = ((ram.rd(ea & !3) >> (8 * (ea & 3))) & 0xFFFF) as u64,
             0x2B => {
                 assert_eq!(ea % 4, 0, "unaligned sw at {pc:#x}");
                 ram.wr(ea, cpu.r[rt] as u32)
@@ -183,6 +188,9 @@ fn fresh(orig0: u32) -> Ram {
     r.wr(a.alloc_site, jal(a.alloc_fn));
     r.wr(a.alloc_site + 4, LI_A0_0X408);
     r.wr(a.alloc_current, HEAP);
+    // teleport: the routine's first word and a caller of it
+    r.wr(a.reposition, REPOSITION_HEAD);
+    r.wr(a.reposition_site + 0x10, jal(a.reposition));
     // the camera object the getter works on
     r.wr(ARG + 8, HOLDER);
     r.wr(HOLDER + 0x30, CAM);
@@ -302,7 +310,9 @@ fn encoders_for_the_garage_and_allocator_stubs() {
     assert_eq!(addiu(AT, AT, 0xFFFF), 0x2421_FFFF);
     assert_eq!(addiu(SP, SP, 0xFFF0), 0x27BD_FFF0);
     assert_eq!(sd(A0, SP, 8), 0xFFA4_0008);
-    assert_eq!(addiu(A0, ZERO, blk::SIZE + blk::ALIGN), 0x2404_00D0);
+    assert_eq!(addiu(A0, ZERO, blk::SIZE + blk::ALIGN), 0x2404_0100);
+    assert_eq!(jalr(V0), 0x0040_F809);
+    assert_eq!(lhu(A1, V1, 8), 0x9465_0008);
     assert_eq!(jal(0x003B_14D0), 0x0C0E_C534);
     // `li $a0, 0x408` as the dump shows it in the delay slot of `jal __builtin_new`
     assert_eq!(addiu(A0, ZERO, 0x408), LI_A0_0X408);
@@ -312,16 +322,18 @@ fn encoders_for_the_garage_and_allocator_stubs() {
 fn stub_branches_land_where_the_comments_say() {
     let a = Addrs::REMIX;
     let w = cam_stub_words(&a, 0x1234_5678);
-    assert_eq!(w.len(), 37);
-    assert_eq!(w[15], j(0x0051_5798)); // continues the original getter at word [2]
-    // beq at 4 -> 17, beq at 8 -> 15, bne at 20 -> 15
+    assert_eq!(w.len(), 45);
+    assert_eq!(w[21], j(0x0051_5798)); // continues the original getter at word [2]
     assert_eq!(4 + 1 + (w[4] & 0xFFFF), CAM_L_NOBLK);
-    assert_eq!(8 + 1 + (w[8] & 0xFFFF), CAM_L_ORIG);
-    assert_eq!((20 + 1 + (w[20] & 0xFFFF) as u16 as i16 as i32) as u32, CAM_L_ORIG);
+    assert_eq!(9 + 1 + (w[9] & 0xFFFF), CAM_L_TP);
+    assert_eq!(14 + 1 + (w[14] & 0xFFFF), CAM_L_ORIG);
+    assert_eq!((26 + 1 + (w[26] & 0xFFFF) as u16 as i16 as i32) as u32, CAM_L_ORIG);
     // frozen path returns *(block + PTR)
-    assert_eq!(w[11], lw(V0, V0, 0x100));
-    assert_eq!(w[12], lw(V0, V0, blk::PTR));
-    assert_eq!(w[12], 0x8C42_0008);
+    assert_eq!(w[17], lw(V0, V0, 0x100));
+    assert_eq!(w[18], lw(V0, V0, blk::PTR));
+    assert_eq!(w[18], 0x8C42_0008);
+    let t = tp_stub_words(&a);
+    assert_eq!(45 + 1 + (t[45] & 0xFFFF), TP_L_DONE);
     let h = hide_stub_words(&a, UCR);
     assert_eq!(h.len(), 31);
     assert_eq!(8 + 1 + (h[8] & 0xFFFF), HIDE_L_EPI);
@@ -671,6 +683,63 @@ fn pose_is_double_buffered_and_the_pointer_flips_last() {
 }
 
 #[test]
+fn teleport_runs_once_on_the_game_thread_and_then_the_getter_carries_on() {
+    const CAR: u32 = 0x0140_0000;
+    const SIM: u32 = 0x0140_1000;
+    const INST: u32 = 0x0140_2000;
+    const BODY: u32 = 0x0140_3000;
+    const ICS: u32 = 0x0140_4000;
+    const LEVEL: u32 = 0x0140_5000;
+    const VTABLE: u32 = 0x0140_6000;
+    const MOVE: u32 = 0x0044_0000;
+    let a = Addrs::REMIX;
+    let ram = fresh(ORIG0);
+    let (g, base) = installed_with_block(&ram, 0x0123_4560);
+    ram.wr(CAR + 4, SIM);
+    ram.wr(CAR + 0x18, INST);
+    ram.wr(INST + 8, 0x1234_0042);
+    ram.wr(SIM + 0x68, BODY);
+    ram.wr(SIM + 0x54, 0.5f32.to_bits()); // centre offset
+    ram.wr(BODY + 0x0C, ICS);
+    ram.wr(a.level_ptr, LEVEL);
+    ram.wr(LEVEL + 0x18, VTABLE);
+    ram.wr(VTABLE + 0x94, MOVE);
+    block_on(g.teleport(CAR, &IDENT)).unwrap();
+    assert!(block_on(g.teleport_pending()).unwrap());
+
+    let (mut moved, mut leveled) = (0, 0);
+    let mut cpu = Cpu::new(a.cam_routine);
+    cpu.set(A0, ARG);
+    cpu.set(RA, RET);
+    cpu.set(SP, SP0);
+    run(&ram, &mut cpu, &[a.cam_routine + 8], &mut |pc, cpu| {
+        if pc == a.reposition {
+            assert_eq!((cpu.reg(A0), cpu.reg(A1)), (SIM, base + blk::TP_MATRIX));
+            moved += 1;
+            true
+        } else if pc == MOVE {
+            assert_eq!((cpu.reg(A0), cpu.reg(A1), cpu.reg(A2)), (LEVEL, 0x42, ICS + 0x60));
+            leveled += 1;
+            true
+        } else {
+            false
+        }
+    });
+    assert_eq!((moved, leveled), (1, 1));
+    let body: Vec<f32> = (0..12).map(|i| f32::from_bits(ram.rd(ICS + 0x60 + 4 * i))).collect();
+    let mut want = IDENT;
+    want[10] += 0.5;
+    assert_eq!(body, want, "our matrix wins over whatever the game routine left");
+    assert_eq!((cpu.reg(V1), cpu.reg(SP), cpu.reg(RA)), (CAM, SP0, RET));
+    assert!(!block_on(g.teleport_pending()).unwrap());
+
+    // a request the game never picks up can be withdrawn
+    block_on(g.teleport(CAR, &IDENT)).unwrap();
+    block_on(g.cancel_teleport()).unwrap();
+    assert!(!block_on(g.teleport_pending()).unwrap());
+}
+
+#[test]
 fn frame_counter_reads_the_vblank_word() {
     let ram = fresh(ORIG0);
     let a = Addrs::REMIX;
@@ -714,6 +783,7 @@ fn stubs_sit_in_crt0_and_the_only_fixed_data_is_the_control_block() {
         (a.fov_stub, fov_stub_words(&a).len() as u32 * 4),
         (a.hide_stub, hide_stub_words(&a, 0).len() as u32 * 4),
         (a.ctl_base, 16),
+        (a.tp_stub, tp_stub_words(&a).len() as u32 * 4),
     ];
     mem.sort();
     for (s, n) in &mem {
@@ -737,6 +807,10 @@ fn stubs_sit_in_crt0_and_the_only_fixed_data_is_the_control_block() {
         (blk::MAGIC, 4),
         (blk::MATRIX, 48),
         (blk::MATRIX_B, 48),
+        (blk::TP, 4),
+        (blk::TP_SIM, 4),
+        (blk::TP_CAR, 4),
+        (blk::TP_MATRIX, 48),
     ];
     fields.sort();
     for w in fields.windows(2) {

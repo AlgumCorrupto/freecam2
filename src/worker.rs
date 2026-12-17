@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::camera::{Frame3, Matrix12, OrbitCam, RelativeCam};
-use crate::game::{Addrs, Game};
+use crate::camera::{Frame3, Matrix12, OrbitCam, RelativeCam, TripodCam};
+use crate::game::{blk, Addrs, Game};
 use crate::mem::{Memory, Pine};
 use crate::opponents::{self, Link, Racer};
 
@@ -37,6 +37,7 @@ pub enum Pose {
     Fixed(Matrix12),
     Orbit { cam: OrbitCam, slot: u32 },
     Relative { cam: RelativeCam, slot: u32 },
+    Tripod { cam: TripodCam, max_pitch: f32, slot: u32 },
 }
 
 pub enum Cmd {
@@ -48,6 +49,8 @@ pub enum Cmd {
     /// Fresh matrix of one racer (by slot), answered through `UiState::target_result`.
     /// Used when switching modes so the camera can start exactly where it is.
     ReadTarget { slot: u32 },
+    /// Move a racer's car to this matrix.
+    Teleport { slot: u32, matrix: Matrix12 },
     Shutdown,
 }
 
@@ -255,6 +258,16 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, shared: Arc<Shared>, ctx: eframe::e
                     };
                     shared.with(|s| s.target_result = Some(res));
                 }
+                Cmd::Teleport { slot, matrix } => {
+                    let msg = match &game {
+                        None => "Not connected".to_string(),
+                        Some(g) => match teleport(g, slot, &matrix).await {
+                            Ok(report) => format!("Teleport racer #{slot}: {report}"),
+                            Err(e) => format!("Couldn't move racer #{slot}: {e}"),
+                        },
+                    };
+                    shared.with(|s| s.status = msg);
+                }
                 Cmd::Disable => {
                     enabled = false;
                     if let (true, Some(g)) = (armed, &game) {
@@ -344,7 +357,7 @@ async fn run(mut rx: UnboundedReceiver<Cmd>, shared: Arc<Shared>, ctx: eframe::e
 async fn world_matrix(pose: &Pose, g: &Game<Pine>, poller: &mut Poller) -> Result<Option<Matrix12>, String> {
     let slot = match pose {
         Pose::Fixed(m) => return Ok(Some(*m)),
-        Pose::Orbit { slot, .. } | Pose::Relative { slot, .. } => *slot,
+        Pose::Orbit { slot, .. } | Pose::Relative { slot, .. } | Pose::Tripod { slot, .. } => *slot,
     };
     let Some(link) = poller.links.iter().find(|l| l.slot == slot).copied() else {
         return Ok(None); // not resolved yet (the poller retries every second)
@@ -361,7 +374,50 @@ async fn world_matrix(pose: &Pose, g: &Game<Pine>, poller: &mut Poller) -> Resul
         Pose::Fixed(m) => *m,
         Pose::Orbit { cam, .. } => cam.to_matrix(&t),
         Pose::Relative { cam, .. } => cam.to_matrix(&t),
+        Pose::Tripod { cam, max_pitch, .. } => cam.to_matrix(&t, *max_pitch),
     }))
+}
+
+async fn teleport(g: &Game<Pine>, slot: u32, m: &Matrix12) -> Result<String, String> {
+    // Resolve again right now: cached pointers may be from before a race restart.
+    let links = opponents::resolve(g.mem()).await.map_err(|e| e.to_string())?;
+    let link = links.iter().find(|l| l.slot == slot).ok_or("no such racer (is a race loaded?)")?;
+    g.teleport(link.car, m).await.map_err(|e| e.to_string())?;
+    for _ in 0..100 {
+        if !g.teleport_pending().await.map_err(|e| e.to_string())? {
+            // Diagnostic: where is the position right after the call, and half a second later?
+            let block = g.block_addr().ok_or("no data block")?;
+            let sent = read_pos(g, block + blk::TP_MATRIX + 36).await?;
+            let sim = read_word(g, link.car + 4).await?;
+            let collider = read_word(g, sim + 0x68).await?;
+            let body = read_word(g, collider + 0x0C).await? + 0x84;
+            let car = link.instance + 0x34;
+            let (body0, car0) = (read_pos(g, body).await?, read_pos(g, car).await?);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (body1, car1) = (read_pos(g, body).await?, read_pos(g, car).await?);
+            let report = format!(
+                "\nsent {sent}\nphysics {body0} -> {body1}\nmodel {car0} -> {car1}"
+            );
+            eprintln!("teleport racer #{slot}: {report}");
+            return Ok(report);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    g.cancel_teleport().await.map_err(|e| e.to_string())?;
+    Err("the game didn't respond (is it paused in the emulator?)".into())
+}
+
+async fn read_word(g: &Game<Pine>, addr: u32) -> Result<u32, String> {
+    g.mem().read_u32(addr).await.map_err(|e| e.to_string())
+}
+
+/// Three floats as "(x, y, z)".
+async fn read_pos(g: &Game<Pine>, addr: u32) -> Result<String, String> {
+    let mut v = [0.0f32; 3];
+    for (i, x) in v.iter_mut().enumerate() {
+        *x = f32::from_bits(read_word(g, addr + 4 * i as u32).await?);
+    }
+    Ok(format!("({:.1}, {:.1}, {:.1})", v[0], v[1], v[2]))
 }
 
 async fn read_target(g: &Game<Pine>, poller: &Poller, slot: u32) -> Result<Matrix12, String> {

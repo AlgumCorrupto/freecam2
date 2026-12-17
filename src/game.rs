@@ -75,6 +75,13 @@ pub const fn lw(rt: u32, base: u32, off: u32) -> u32 {
 pub const fn lbu(rt: u32, base: u32, off: u32) -> u32 {
     itype(0x24, base, rt, off)
 }
+pub const fn lhu(rt: u32, base: u32, off: u32) -> u32 {
+    itype(0x25, base, rt, off)
+}
+/// `jalr rs` (return address in $ra)
+pub const fn jalr(rs: u32) -> u32 {
+    (rs << 21) | (RA << 11) | 0x09
+}
 pub const fn sw(rt: u32, base: u32, off: u32) -> u32 {
     itype(0x2B, base, rt, off)
 }
@@ -141,12 +148,19 @@ pub mod blk {
     pub const HIDE: u32 = 0x10;
     /// Written by the host once the block is initialised; lets a later run recognise (and reuse) it.
     pub const MAGIC: u32 = 0x14;
+    /// Teleport request: host writes 1, the stub sets 2 while it works and 0 when done.
+    pub const TP: u32 = 0x18;
+    /// `mcCarSim*` and `mcCar*` of the car to move.
+    pub const TP_SIM: u32 = 0x1C;
+    pub const TP_CAR: u32 = 0x20;
     /// Our 12-float matrix (what the getter returns while frozen).
     pub const MATRIX: u32 = 0x40;
     /// Second pose buffer (same layout). The host writes the idle one, then flips `PTR`.
     pub const MATRIX_B: u32 = 0x80;
     /// Bytes we use. The request to the allocator is `SIZE + ALIGN` so the base can be aligned up.
-    pub const SIZE: u32 = 0xC0;
+    /// Where to move it (12 floats).
+    pub const TP_MATRIX: u32 = 0xC0;
+    pub const SIZE: u32 = 0xF0;
     pub const ALIGN: u32 = 16;
     pub const MAGIC_VALUE: u32 = 0x4B4C_4246; // "FBLK"
 }
@@ -160,7 +174,7 @@ pub mod ctl {
     /// What the allocator returned (unaligned base). Written by the stub, kept across runs for reuse.
     pub const RESULT: u32 = 0x08;
     pub const MAGIC: u32 = 0x0C;
-    pub const MAGIC_VALUE: u32 = 0x4C54_4346; // "FCTL"
+    pub const MAGIC_VALUE: u32 = 0x3254_4346; // "FCT2" (bump when the block grows: old blocks are too small)
 }
 
 // ---- Addresses ------------------------------------------------------------------------------
@@ -203,6 +217,14 @@ pub struct Addrs {
     pub flash_a: u32,
     pub flash_b: u32,
     pub hide_stub: u32,
+    // ---- teleport ----------------------------------------------------------------------------
+    /// `mcCarSim::Reposition(this, const Matrix34 *)`: snaps to the ground, zeroes the velocity.
+    pub reposition: u32,
+    /// `sub_2DD738`, a tiny caller of `reposition` (verification only).
+    pub reposition_site: u32,
+    /// `phLevel::ActiveInstance`; its vtable slot +0x94 moves an object inside the level.
+    pub level_ptr: u32,
+    pub tp_stub: u32,
 }
 
 impl Addrs {
@@ -223,12 +245,19 @@ impl Addrs {
         flash_a: 0x14,
         flash_b: 0x18,
         hide_stub: 0x001A_0200,
+        reposition: 0x002D_D308,
+        reposition_site: 0x002D_D738,
+        level_ptr: 0x0061_9EEC,
+        tp_stub: 0x001A_0300,
     };
 }
 
 /// Word indices inside `cam_stub_words` that the branches target.
-const CAM_L_ORIG: u32 = 15;
-const CAM_L_NOBLK: u32 = 17;
+const CAM_L_ORIG: u32 = 21;
+const CAM_L_NOBLK: u32 = 23;
+const CAM_L_TP: u32 = 43;
+/// First word of `mcCarSim::Reposition` (`addiu $sp, -0x120`).
+pub const REPOSITION_HEAD: u32 = 0x27BD_FEE0;
 
 /// Runs instead of the first two words of the camera getter (`v0 = a0->8; v1 = v0->0x30`, then it works out the
 /// matrix from `v1`).
@@ -251,39 +280,113 @@ pub fn cam_stub_words(a: &Addrs, orig0: u32) -> Vec<u32> {
         beq(AT, ZERO, rel(4, CAM_L_NOBLK)),      // 4
         NOP,                                     // 5
         sw(V1, AT, blk::OBJ),                    // 6  save camera object pointer
-        lw(AT, AT, blk::FLAG),                   // 7  at = flag
-        beq(AT, ZERO, rel(8, CAM_L_ORIG)),       // 8  flag==0 -> original path
-        NOP,                                     // 9
-        lui(V0, hi),                             // 10 frozen: return the published pose buffer
-        lw(V0, V0, c(ctl::BOOT)),                // 11 v0 = block
-        lw(V0, V0, blk::PTR),                    // 12 v0 = *ptr_slot
-        JR_RA,                                   // 13
-        NOP,                                     // 14
-        j(a.cam_routine + 8),                    // 15 CAM_L_ORIG: continue original at word [2]
-        NOP,                                     // 16
-        lui(AT, hi),                             // 17 CAM_L_NOBLK: has the host asked for a block?
-        lw(AT, AT, c(ctl::REQ)),                 // 18
-        addiu(AT, AT, 0xFFFF),                   // 19 at = req - 1
-        bne(AT, ZERO, rel(20, CAM_L_ORIG)), // 20 req != 1 -> original path (v1 untouched until here)
-        NOP,                                // 21
-        addiu(SP, SP, 0xFFF0),              // 22 -- allocate: frame of 16 bytes --
-        sd(RA, SP, 0),                      // 23
-        sd(A0, SP, 8),                      // 24 the getter's argument, needed again after the call
-        lui(AT, hi),                        // 25
-        addiu(V0, ZERO, 2),                 // 26
-        sw(V0, AT, c(ctl::REQ)),            // 27 req = 2: in progress, nobody asks twice
-        jal(a.alloc_fn),                    // 28 __builtin_new(SIZE + ALIGN)
-        addiu(A0, ZERO, blk::SIZE + blk::ALIGN), // 29 delay slot
-        lui(AT, hi),                        // 30
-        sw(V0, AT, c(ctl::RESULT)),         // 31 result first, then...
-        sw(ZERO, AT, c(ctl::REQ)), // 32 ...req = 0 (so "req == 0 && result == 0" means "never asked")
-        ld(A0, SP, 8),             // 33
-        ld(RA, SP, 0),             // 34
-        j(a.cam_stub),             // 35 start over, now through the plain original path
-        addiu(SP, SP, 0x10),       // 36 delay slot
+        lw(AT, AT, blk::TP),                     // 7  teleport requested?
+        addiu(AT, AT, 0xFFFF),                   // 8
+        beq(AT, ZERO, rel(9, CAM_L_TP)),         // 9
+        NOP,                                     // 10
+        lui(AT, hi),                             // 11
+        lw(AT, AT, c(ctl::BOOT)),                // 12
+        lw(AT, AT, blk::FLAG),                   // 13 at = flag
+        beq(AT, ZERO, rel(14, CAM_L_ORIG)),      // 14 flag==0 -> original path
+        NOP,                                     // 15
+        lui(V0, hi),                             // 16 frozen: return the published pose buffer
+        lw(V0, V0, c(ctl::BOOT)),                // 17 v0 = block
+        lw(V0, V0, blk::PTR),                    // 18 v0 = *ptr_slot
+        JR_RA,                                   // 19
+        NOP,                                     // 20
+        j(a.cam_routine + 8),                    // 21 CAM_L_ORIG: continue original at word [2]
+        NOP,                                     // 22
+        lui(AT, hi),                             // 23 CAM_L_NOBLK: has the host asked for a block?
+        lw(AT, AT, c(ctl::REQ)),                 // 24
+        addiu(AT, AT, 0xFFFF),                   // 25 at = req - 1
+        bne(AT, ZERO, rel(26, CAM_L_ORIG)), // 26 req != 1 -> original path (v1 untouched until here)
+        NOP,                                // 27
+        addiu(SP, SP, 0xFFF0),              // 28 -- allocate: frame of 16 bytes --
+        sd(RA, SP, 0),                      // 29
+        sd(A0, SP, 8),                      // 30 the getter's argument, needed again after the call
+        lui(AT, hi),                        // 31
+        addiu(V0, ZERO, 2),                 // 32
+        sw(V0, AT, c(ctl::REQ)),            // 33 req = 2: in progress, nobody asks twice
+        jal(a.alloc_fn),                    // 34 __builtin_new(SIZE + ALIGN)
+        addiu(A0, ZERO, blk::SIZE + blk::ALIGN), // 35 delay slot
+        lui(AT, hi),                        // 36
+        sw(V0, AT, c(ctl::RESULT)),         // 37 result first, then...
+        sw(ZERO, AT, c(ctl::REQ)), // 38 ...req = 0 (so "req == 0 && result == 0" means "never asked")
+        ld(A0, SP, 8),             // 39
+        ld(RA, SP, 0),             // 40
+        j(a.cam_stub),             // 41 start over, now through the plain original path
+        addiu(SP, SP, 0x10),       // 42 delay slot
+        j(a.tp_stub),                            // 43 CAM_L_TP: move the car, then start over
+        NOP,                                     // 44
     ];
     debug_assert_eq!(words[CAM_L_ORIG as usize], j(a.cam_routine + 8));
     debug_assert_eq!(words[CAM_L_NOBLK as usize], lui(AT, hi));
+    debug_assert_eq!(words[CAM_L_TP as usize], j(a.tp_stub));
+    words
+}
+
+/// Index of the epilogue in `tp_stub_words`.
+const TP_L_DONE: u32 = 55;
+
+/// Reached from the camera stub when `blk::TP == 1`, so it runs on the game's own thread. Calls
+/// `mcCarSim::Reposition(sim, &matrix)`, then tells the level the car moved (what
+/// `aiBrain::TeleportCar` does), and jumps back to the start of the camera stub.
+///
+/// In game, `Reposition` left the car at the origin, so its result is overwritten with our matrix
+/// (before the level is told). The call is kept for zeroing the velocity.
+pub fn tp_stub_words(a: &Addrs) -> Vec<u32> {
+    let hi = a.ctl_base >> 16;
+    let boot = (a.ctl_base + ctl::BOOT) & 0xFFFF;
+    let lvl_hi = (a.level_ptr + 0x8000) >> 16; // `lw` sign-extends its offset
+    let mut words = vec![
+        addiu(SP, SP, 0xFFE0),
+        sd(RA, SP, 0),
+        sd(A0, SP, 8),                        //  the getter's argument
+        lui(AT, hi),
+        lw(AT, AT, boot),
+        addiu(V0, ZERO, 2),
+        sw(V0, AT, blk::TP),                  //  in progress (no recursion)
+        lw(A0, AT, blk::TP_SIM),
+        jal(a.reposition),
+        addiu(A1, AT, blk::TP_MATRIX),        //  delay slot
+        lui(AT, hi),
+        lw(AT, AT, boot),
+        lw(V1, AT, blk::TP_CAR),
+        lw(V1, V1, 0x18),                     // mcCarInstance
+        lui(A0, lvl_hi),
+        lw(A0, A0, a.level_ptr & 0xFFFF),
+        beq(A0, ZERO, rel(16, TP_L_DONE)),
+        NOP,
+        lhu(A1, V1, 8),                       // its index in the level
+        lw(V0, AT, blk::TP_SIM),
+        lw(V0, V0, 0x68),
+        lw(A2, V0, 0x0C),
+        lw(V0, A0, 0x18),                     // vtable
+        lw(V0, V0, 0x94),
+        jalr(V0),
+        addiu(A2, A2, 0x60),                  // delay slot: the new matrix
+        lui(AT, hi),                          // TP_L_DONE
+        lw(AT, AT, boot),
+        sw(ZERO, AT, blk::TP),
+        ld(A0, SP, 8),
+        ld(RA, SP, 0),
+        j(a.cam_stub),
+        addiu(SP, SP, 0x20),                  // delay slot
+    ];
+    // v0 = the physics matrix holder; copy TP_MATRIX over its matrix at +0x60
+    let mut copy = vec![
+        lui(AT, hi),
+        lw(AT, AT, boot),
+        lw(V0, AT, blk::TP_SIM),
+        lw(V0, V0, 0x68),
+        lw(V0, V0, 0x0C),
+    ];
+    for i in 0..12 {
+        copy.push(lw(V1, AT, blk::TP_MATRIX + 4 * i));
+        copy.push(sw(V1, V0, 0x60 + 4 * i));
+    }
+    words.splice(10..10, copy); // right after the call's delay slot
+    debug_assert_eq!(words[TP_L_DONE as usize], lui(AT, hi));
     words
 }
 
@@ -355,6 +458,8 @@ pub struct Game<M: Memory> {
     orig_site: Option<u32>,
     /// Why the garage-menu hide isn't available, if it isn't.
     pub garage_note: Option<String>,
+    /// False if this build doesn't match the teleport addresses.
+    can_teleport: bool,
     /// Which pose buffer `ptr_slot` currently points at (false = `matrix`, true = `matrix_b`).
     front_is_b: AtomicBool,
     /// Base of our block in the game's heap. 0 until it has been allocated, initialised and published.
@@ -505,6 +610,16 @@ impl<M: Memory> Game<M> {
         // without hiding the menu, and `garage_note` says why). The call site must be a `jal` (or
         // already ours), "RStick" must be where we think, and so must `mcFlash::SetContextVariable`.
         let garage = check_garage(&mem, &a).await?;
+        // Teleport (best effort, like the garage hook).
+        let can_teleport = mem.read_u32(a.reposition).await? == REPOSITION_HEAD
+            && mem.read_u32(a.reposition_site + 0x10).await? == jal(a.reposition);
+
+        // A hook left by a crashed run (maybe an older version with another layout): take it out
+        // while the stubs are rewritten.
+        if already {
+            mem.write_u64(a.cam_routine, (LW_V1_0X30_V0 as u64) << 32 | orig0 as u64)
+                .await?;
+        }
 
         // Control words: fresh ones, or the ones an earlier run left (it crashed, or it exited and kept its block).
         let c = a.ctl_base;
@@ -537,6 +652,9 @@ impl<M: Memory> Game<M> {
         for (i, w) in cam_stub.iter().enumerate() {
             mem.write_u32(a.cam_stub + 4 * i as u32, *w).await?;
         }
+        for (i, w) in tp_stub_words(&a).iter().enumerate() {
+            mem.write_u32(a.tp_stub + 4 * i as u32, *w).await?;
+        }
         for (i, w) in fov_stub.iter().enumerate() {
             mem.write_u32(a.fov_stub + 4 * i as u32, *w).await?;
         }
@@ -551,11 +669,9 @@ impl<M: Memory> Game<M> {
         } else {
             0
         };
-        if !already {
-            // Single aligned 64-bit store: `j stub ; nop`.
-            mem.write_u64(a.cam_routine, (NOP as u64) << 32 | patched_head as u64)
-                .await?;
-        }
+        // Single aligned 64-bit store: `j stub ; nop`.
+        mem.write_u64(a.cam_routine, (NOP as u64) << 32 | patched_head as u64)
+            .await?;
         let (orig_site, garage_note) = match garage {
             Ok(g) => {
                 if !g.already {
@@ -571,6 +687,7 @@ impl<M: Memory> Game<M> {
             orig0,
             orig_site,
             garage_note,
+            can_teleport,
             front_is_b: AtomicBool::new(false),
             block: AtomicU32::new(block),
         })
@@ -670,6 +787,52 @@ impl<M: Memory> Game<M> {
         self.mem.write_u32(block + blk::FOV, fov.to_bits()).await?;
         self.mem.write_u32(block + blk::PTR, base).await?;
         self.front_is_b.store(to_b, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Ask the game to move a car. The camera stub does it on the next camera request; follow with
+    /// `teleport_pending` and, if it never runs, `cancel_teleport`.
+    pub async fn teleport(&self, car: u32, m: &Matrix12) -> Result<()> {
+        if !self.can_teleport {
+            return Err("this game build doesn't match the teleport routine".into());
+        }
+        let block = self.live_block().await?;
+        let plausible = |p: u32| (0x0010_0000..0x0200_0000).contains(&p) && p % 4 == 0;
+        let sim = self.mem.read_u32(car + 4).await?;
+        if !plausible(sim) {
+            return Err("the car has no simulation object".into());
+        }
+        let collider = self.mem.read_u32(sim + 0x68).await?;
+        if !plausible(collider) || !plausible(self.mem.read_u32(collider + 0x0C).await?) {
+            return Err("the car has no physics body".into());
+        }
+        // The physics body sits at the car's origin plus this offset (`Reposition` adds it too).
+        let mut m = *m;
+        for i in 0..3 {
+            let off = f32::from_bits(self.mem.read_u32(sim + 0x50 + 4 * i as u32).await?);
+            if off.is_finite() && off.abs() < 10.0 {
+                m[9 + i] += off;
+            }
+        }
+        for (i, v) in m.iter().enumerate() {
+            self.mem.write_u32(block + blk::TP_MATRIX + 4 * i as u32, v.to_bits()).await?;
+        }
+        self.mem.write_u32(block + blk::TP_SIM, sim).await?;
+        self.mem.write_u32(block + blk::TP_CAR, car).await?;
+        self.mem.write_u32(block + blk::TP, 1).await // last: arms the stub
+    }
+
+    pub async fn teleport_pending(&self) -> Result<bool> {
+        let block = self.live_block().await?;
+        Ok(self.mem.read_u32(block + blk::TP).await? != 0)
+    }
+
+    /// Drop a request the game hasn't picked up, so it can't fire later with stale pointers.
+    pub async fn cancel_teleport(&self) -> Result<()> {
+        let block = self.live_block().await?;
+        if self.mem.read_u32(block + blk::TP).await? == 1 {
+            self.mem.write_u32(block + blk::TP, 0).await?;
+        }
         Ok(())
     }
 

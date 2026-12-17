@@ -17,11 +17,14 @@ use std::thread::JoinHandle;
 use eframe::egui::{self, CursorGrab, Key, ViewportCommand};
 use tokio::sync::mpsc::UnboundedSender;
 
-use camera::{Frame3, FreeCam, Input, Matrix12, OrbitCam, RelativeCam};
+use camera::{Frame3, FreeCam, Input, Matrix12, OrbitCam, RelativeCam, TripodCam};
 use config::Config;
 use keybinds::{Action, Keybinds};
 use opponents::Racer;
 use worker::{Cmd, Pose, Shared, TICK_DT};
+
+/// "Place racer at camera" (hotkey and button). Set to `true` to bring it back.
+const PLACE_RACER_ENABLED: bool = false;
 
 /// A binding resolved to something egui can query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +108,8 @@ enum Mode {
     Orbit,
     /// Rides along with the target racer, pose stored in the racer's own space.
     Relative,
+    /// Stays where it is and turns to follow the target racer.
+    Tripod,
 }
 
 /// Something that needs a fresh read of the target racer before it can be applied
@@ -124,6 +129,7 @@ struct App {
     cam: FreeCam,
     orbit: OrbitCam,
     rel: RelativeCam,
+    tripod: TripodCam,
     mode: Mode,
     /// Racer slot that Orbit / Relative follow.
     target: Option<u32>,
@@ -167,6 +173,7 @@ impl App {
             cam: FreeCam::from_cfg(&config.camera),
             orbit: OrbitCam::from_cfg(&config),
             rel: RelativeCam::from_cfg(&config),
+            tripod: TripodCam::from_cfg(&config),
             mode: Mode::Free,
             target: None,
             pending: None,
@@ -331,6 +338,9 @@ impl App {
             egui::Grid::new("keybind_grid").striped(true).num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
                 let mut group = "";
                 for &a in Action::ALL {
+                    if a == Action::PlaceRacer && !PLACE_RACER_ENABLED {
+                        continue;
+                    }
                     if a.group() != group {
                         group = a.group();
                         ui.strong(group);
@@ -498,6 +508,9 @@ impl App {
                     (Mode::Free, _) => Some(self.cam.to_matrix()),
                     (Mode::Orbit, Some(t)) => Some(self.orbit.to_matrix(&t)),
                     (Mode::Relative, Some(t)) => Some(self.rel.to_matrix(&t)),
+                    (Mode::Tripod, Some(t)) => {
+                        Some(self.tripod.to_matrix(&t, self.cam.tune.max_pitch()))
+                    }
                     (_, None) => last_pose,
                 };
                 let Some(world) = world else {
@@ -506,15 +519,19 @@ impl App {
                 };
                 match mode {
                     Mode::Free => self.cam.set_from_matrix(&world),
-                    Mode::Orbit | Mode::Relative => {
+                    Mode::Orbit | Mode::Relative | Mode::Tripod => {
                         let Some(t) = target else {
                             self.set_status(format!("Can't follow racer: {err}"));
                             return;
                         };
                         if mode == Mode::Orbit {
                             self.orbit.look_from(Frame3::from_matrix(&world).p, &t);
-                        } else {
+                        } else if mode == Mode::Relative {
                             self.rel.attach(&world, &t);
+                        } else {
+                            // plant the tripod where the camera is now
+                            self.tripod.pos = Frame3::from_matrix(&world).p;
+                            self.tripod.roll = 0.0;
                         }
                     }
                 }
@@ -532,6 +549,19 @@ impl App {
                     self.rel.reset_chase(&t);
                 }
             }
+        }
+    }
+
+    /// Free mode: move the target racer to where the camera is.
+    fn place_racer(&mut self) {
+        if !PLACE_RACER_ENABLED || !self.active || self.mode != Mode::Free {
+            return;
+        }
+        match self.target {
+            Some(slot) => {
+                let _ = self.tx.send(Cmd::Teleport { slot, matrix: self.cam.car_matrix() });
+            }
+            None => self.set_status("No racer to move (is a race loaded?)"),
         }
     }
 
@@ -664,6 +694,16 @@ impl eframe::App for App {
                         p(Action::RotateWithVehicle),
                     )
                 });
+                let (k4, place) = ctx.input(|i| {
+                    let p = |a: Action| self.binds[a.index()].pressed(i);
+                    (p(Action::ModeTripod), p(Action::PlaceRacer))
+                });
+                if k4 {
+                    self.request_mode(Mode::Tripod);
+                }
+                if place {
+                    self.place_racer();
+                }
                 if k1 {
                     self.request_mode(Mode::Free);
                 }
@@ -749,6 +789,18 @@ impl eframe::App for App {
                         slot,
                     })
                 }
+                (Mode::Tripod, Some(slot)) => {
+                    if o {
+                        self.tripod.roll = 0.0;
+                    }
+                    self.tripod.roll += inp.roll * self.cam.tune.roll_rate * dt;
+                    self.cam.fov = self.cam.tune.step_fov(self.cam.fov, inp.fov, dt);
+                    Some(Pose::Tripod {
+                        cam: self.tripod.clone(),
+                        max_pitch: self.cam.tune.max_pitch(),
+                        slot,
+                    })
+                }
                 _ => None, // follow mode but no racer known: leave the camera where it is
             };
             if let Some(pose) = pose {
@@ -804,6 +856,7 @@ impl eframe::App for App {
                     (Mode::Free, format!("Free ({})", self.kn(Action::ModeFree))),
                     (Mode::Orbit, format!("Orbit ({})", self.kn(Action::ModeOrbit))),
                     (Mode::Relative, format!("Relative ({})", self.kn(Action::ModeRelative))),
+                    (Mode::Tripod, format!("Tripod ({})", self.kn(Action::ModeTripod))),
                 ];
                 for (m, label) in mode_labels {
                     let usable = self.active && (m == Mode::Free || self.target.is_some());
@@ -814,7 +867,7 @@ impl eframe::App for App {
                     });
                 }
             });
-            if self.mode != Mode::Free {
+            {
                 ui.horizontal(|ui| {
                     if ui.small_button("◀").clicked() {
                         self.cycle_target(&racers, -1);
@@ -824,7 +877,8 @@ impl eframe::App for App {
                         .find(|r| Some(r.slot) == self.target)
                         .map(|r| format!("#{} {}", r.slot, if r.is_player { "player" } else { "AI" }))
                         .unwrap_or_else(|| "none".into());
-                    ui.label(format!("Following {who}"));
+                    let verb = if self.mode == Mode::Free { "Racer" } else { "Following" };
+                    ui.label(format!("{verb} {who}"));
                     if ui.small_button("▶").clicked() {
                         self.cycle_target(&racers, 1);
                     }
@@ -834,6 +888,14 @@ impl eframe::App for App {
             match self.mode {
                 Mode::Free => {
                     ui.add(egui::Slider::new(&mut self.cam.speed, self.cam.tune.min_speed..=self.cam.tune.max_speed).logarithmic(true).text("Speed (u/s)"));
+                    if PLACE_RACER_ENABLED {
+                        ui.add_enabled_ui(self.active && self.target.is_some(), |ui| {
+                            let label = format!("Place racer here ({})", self.kn(Action::PlaceRacer));
+                            if ui.button(label).clicked() {
+                                self.place_racer();
+                            }
+                        });
+                    }
                 }
                 Mode::Orbit => {
                     ui.add(egui::Slider::new(&mut self.orbit.distance, self.orbit.cfg.min_distance..=self.orbit.cfg.max_distance).logarithmic(true).text("Distance"));
@@ -848,6 +910,10 @@ impl eframe::App for App {
                     if ui.button("Reset to chase position").clicked() {
                         self.request_target_op(Pending::ResetChase);
                     }
+                }
+                Mode::Tripod => {
+                    ui.add(egui::Slider::new(&mut self.tripod.focus_height, -2.0..=10.0).text("Look-at height"));
+                    ui.small("To move the tripod: switch to Free, fly there, switch back.");
                 }
             }
             let mut sens_milli = self.cam.sensitivity * 1000.0;
@@ -907,6 +973,10 @@ impl eframe::App for App {
                         l.roll.to_degrees()
                     ))
                 }
+                Mode::Tripod => ui.monospace(format!(
+                    "tripod {:9.2} {:9.2} {:9.2}",
+                    self.tripod.pos.x, self.tripod.pos.y, self.tripod.pos.z
+                )),
             };
             ui.separator();
             ui.collapsing("Racers", |ui| {
@@ -943,7 +1013,7 @@ impl eframe::App for App {
             let help = format!(
                 "{}{}{}{} move · {}/{} up/down · {} boost · mouse look · wheel speed\n\
                  {}/{} roll · {} reset roll · {}/{} FOV · {} toggle · Esc release mouse\n\
-                 {}/{}/{} Free/Orbit/Relative · {}/{} previous/next racer · {} rotate-with-vehicle\n\
+                 {}/{}/{}/{} Free/Orbit/Relative/Tripod · {}/{} previous/next racer · {} rotate-with-vehicle\n\
                  Orbit: mouse orbits, {}/{} or wheel = distance.  Relative: Free controls, in the car's space.\n\
                  Keep THIS window focused while flying.",
                 k(Action::Forward),
@@ -962,6 +1032,7 @@ impl eframe::App for App {
                 k(Action::ModeFree),
                 k(Action::ModeOrbit),
                 k(Action::ModeRelative),
+                k(Action::ModeTripod),
                 k(Action::PrevRacer),
                 k(Action::NextRacer),
                 k(Action::RotateWithVehicle),

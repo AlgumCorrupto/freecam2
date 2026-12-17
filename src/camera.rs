@@ -260,6 +260,42 @@ impl FreeCam {
     pub fn reset_roll(&mut self) {
         self.roll = 0.0;
     }
+
+    /// Where to put a car so that it stands at the camera, heading where the camera looks. Only the
+    /// yaw is kept (the game takes the slope from the ground). Cars share the camera's convention:
+    /// the forward row points backwards.
+    pub fn car_matrix(&self) -> Matrix12 {
+        let (s, c) = self.yaw.sin_cos();
+        [c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c, self.pos.x, self.pos.y, self.pos.z]
+    }
+}
+
+/// Tripod camera: stays where it was planted and turns to keep the racer in view.
+#[derive(Clone, Debug)]
+pub struct TripodCam {
+    pub pos: Vec3,
+    pub roll: f32,
+    /// The camera looks at `racer origin + (0, focus_height, 0)`.
+    pub focus_height: f32,
+}
+
+impl TripodCam {
+    pub fn from_cfg(c: &Config) -> Self {
+        Self { pos: Vec3::ZERO, roll: 0.0, focus_height: c.orbit.focus_height }
+    }
+
+    pub fn to_matrix(&self, target: &Frame3, max_pitch: f32) -> Matrix12 {
+        // racer -> camera, which is the camera's forward row (it points away from the view)
+        let d = self.pos - (target.p + Vec3::new(0.0, self.focus_height, 0.0));
+        let len = d.length();
+        let d = if len < 1e-4 { Vec3::new(0.0, 0.0, 1.0) } else { d / len };
+        let (sy, cy) = d.x.atan2(d.z).sin_cos();
+        let (se, ce) = d.y.clamp(-1.0, 1.0).asin().clamp(-max_pitch, max_pitch).sin_cos();
+        let f = Vec3::new(ce * sy, se, ce * cy);
+        let r = Vec3::new(cy, 0.0, -sy);
+        let (r, u) = apply_roll(r, f.cross(r), self.roll);
+        [r.x, r.y, r.z, u.x, u.y, u.z, f.x, f.y, f.z, self.pos.x, self.pos.y, self.pos.z]
+    }
 }
 
 /// A game matrix split into its rows. Rows are [right, up, forward], then the position.
@@ -814,6 +850,32 @@ mod tests {
         assert!(close(&r.to_matrix(&car), &before, 1e-3));
         r.set_rotate_with_vehicle(true, &car);
         assert!(close(&r.to_matrix(&car), &before, 1e-3));
+    }
+
+    #[test]
+    fn tripod_stays_put_and_keeps_looking_at_the_car() {
+        let mut t = TripodCam::from_cfg(&Config::default());
+        t.pos = Vec3::new(10.0, 8.0, -4.0);
+        for p in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(80.0, 2.0, 50.0)] {
+            let m = t.to_matrix(&tilted_car(p), MAX_PITCH_T);
+            assert!(plausible_matrix(&m));
+            assert_eq!(pos_of(&m), t.pos);
+            let want = p + Vec3::new(0.0, t.focus_height, 0.0) - t.pos;
+            let view = -Vec3::new(m[6], m[7], m[8]);
+            assert!(view.dot(want / want.length()) > 0.999);
+        }
+    }
+
+    #[test]
+    fn car_matrix_faces_where_the_camera_looks_and_stays_level() {
+        let mut c = FreeCam::default();
+        c.pos = Vec3::new(1.0, 2.0, 3.0);
+        c.yaw = 0.8;
+        c.pitch = 0.5;
+        let (car, cam) = (c.car_matrix(), c.to_matrix());
+        assert_eq!(pos_of(&car), c.pos);
+        assert_eq!(&car[3..6], &[0.0, 1.0, 0.0]);
+        assert!((car[6].atan2(car[8]) - cam[6].atan2(cam[8])).abs() < 1e-5);
     }
 
     #[test]
