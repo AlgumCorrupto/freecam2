@@ -355,7 +355,7 @@ pub fn tp_stub_words(a: &Addrs) -> Vec<u32> {
         lw(V1, V1, 0x18),                     // mcCarInstance
         lui(A0, lvl_hi),
         lw(A0, A0, a.level_ptr & 0xFFFF),
-        beq(A0, ZERO, rel(16, TP_L_DONE)),
+        NOP,                                  // placeholder: the `beq a0, zero, TP_L_DONE`, patched below
         NOP,
         lhu(A1, V1, 8),                       // its index in the level
         lw(V0, AT, blk::TP_SIM),
@@ -385,7 +385,13 @@ pub fn tp_stub_words(a: &Addrs) -> Vec<u32> {
         copy.push(lw(V1, AT, blk::TP_MATRIX + 4 * i));
         copy.push(sw(V1, V0, 0x60 + 4 * i));
     }
-    words.splice(10..10, copy); // right after the call's delay slot
+    // The copy goes right after the call's delay slot, which shifts everything after it, so the
+    // null-level branch's own position is computed instead of hard-coded.
+    const COPY_AT: usize = 10;
+    const BEQ_AT_BEFORE_COPY: usize = 16;
+    let beq_at = BEQ_AT_BEFORE_COPY + copy.len();
+    words.splice(COPY_AT..COPY_AT, copy);
+    words[beq_at] = beq(A0, ZERO, rel(beq_at as u32, TP_L_DONE));
     debug_assert_eq!(words[TP_L_DONE as usize], lui(AT, hi));
     words
 }
