@@ -38,6 +38,8 @@ chase_offset = [
 [ui]
 window_width = 520.0
 window_height = 640.0
+compact = false
+compact_corner = "top-left"
 
 [keys]
 forward = 'W'
@@ -57,6 +59,7 @@ mode_free = 'Num1'
 mode_orbit = 'Num2'
 mode_relative = 'Num3'
 mode_tripod = 'Num4'
+toggle_compact = 'H'
 prev_racer = 'OpenBracket'
 next_racer = 'CloseBracket'
 rotate_with_vehicle = 'G'

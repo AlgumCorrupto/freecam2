@@ -64,6 +64,7 @@ actions! {
     ModeOrbit,         mode_orbit,          "Orbit mode",            "Modes",    "Num2";
     ModeRelative,      mode_relative,       "Relative mode",         "Modes",    "Num3";
     ModeTripod,        mode_tripod,         "Tripod mode",           "Modes",    "Num4";
+    ToggleCompact,     toggle_compact,      "Small / full window",   "Modes",    "H";
     PrevRacer,         prev_racer,          "Previous racer",        "Racer",    "OpenBracket";
     NextRacer,         next_racer,          "Next racer",            "Racer",    "CloseBracket";
     RotateWithVehicle, rotate_with_vehicle, "Rotate with vehicle",   "Racer",    "G";

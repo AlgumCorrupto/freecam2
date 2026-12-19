@@ -26,6 +26,53 @@ use worker::{Cmd, Pose, Shared, TICK_DT};
 /// "Place racer at camera" (hotkey and button). Set to `true` to bring it back.
 const PLACE_RACER_ENABLED: bool = false;
 
+/// True when winit will pick its Wayland backend: it does so whenever WAYLAND_DISPLAY (or, failing that,
+/// WAYLAND_SOCKET) is set and non-empty, so this mirrors that check. Wayland apps can't choose their own
+/// stacking order, and can lock the pointer where X11 can only confine it.
+fn on_wayland() -> bool {
+    if !cfg!(all(unix, not(target_os = "macos"))) {
+        return false;
+    }
+    let set = |k: &str| std::env::var(k).map_or(false, |v| !v.is_empty());
+    set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET")
+}
+
+/// Windows and X11 can only confine the pointer to the window (raw motion events still drive the look);
+/// Wayland and macOS can lock it.
+fn confine_pointer() -> bool {
+    cfg!(windows) || (cfg!(all(unix, not(target_os = "macos"))) && !on_wayland())
+}
+
+/// Size of the HUD window while compacted (points). There is no title bar in this mode, so this is the
+/// whole window: one row of label + buttons. Widen it if the buttons get clipped on your setup.
+const COMPACT_SIZE: egui::Vec2 = egui::vec2(256.0, 30.0);
+
+/// A window size/position to apply over a few frames. Toggling the title bar changes the client area
+/// and the OS/window manager applies that asynchronously, so a single resize sent in the same frame
+/// can be overridden by it (that is what left the window stuck at the small size).
+struct PendingGeom {
+    size: egui::Vec2,
+    pos: Option<egui::Pos2>,
+    /// Lock the window to this size once applied (the HUD isn't meant to be dragged to another size).
+    lock: bool,
+    frames: u8,
+}
+const GEOM_FRAMES: u8 = 6;
+
+/// Top-left outer position for the HUD in the chosen corner of a monitor of the given size. A
+/// taskbar/panel isn't known, so the bottom edge keeps a generous margin.
+fn corner_pos(corner: &str, monitor: egui::Vec2) -> egui::Pos2 {
+    let (mx, top, bottom) = (16.0, 12.0, 64.0);
+    let right_x = (monitor.x - COMPACT_SIZE.x - mx).max(0.0);
+    let bottom_y = (monitor.y - COMPACT_SIZE.y - bottom).max(0.0);
+    match corner {
+        "top-right" => egui::pos2(right_x, top),
+        "bottom-left" => egui::pos2(mx, bottom_y),
+        "bottom-right" => egui::pos2(right_x, bottom_y),
+        _ => egui::pos2(mx, top),
+    }
+}
+
 /// A binding resolved to something egui can query.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Bind {
@@ -150,6 +197,13 @@ struct App {
     active: bool,
     waiting_seed: bool,
     mouse_captured: bool,
+    /// The window is currently shrunk to the HUD.
+    compact: bool,
+    /// Outer position and inner size from before the shrink, restored afterwards (each can be unknown,
+    /// e.g. the position on Wayland). Kept until the restore has finished.
+    saved_geom: Option<(Option<egui::Pos2>, Option<egui::Vec2>)>,
+    /// A resize/move still being applied over the next few frames.
+    pending_geom: Option<PendingGeom>,
     /// `UiState::vblanks` at the previous UI frame: the difference is how much game time has passed.
     last_vblanks: u64,
 }
@@ -188,6 +242,9 @@ impl App {
             active: false,
             waiting_seed: false,
             mouse_captured: false,
+            compact: false,
+            saved_geom: None,
+            pending_geom: None,
             last_vblanks: 0,
         }
     }
@@ -425,14 +482,130 @@ impl App {
             return;
         }
         self.mouse_captured = on;
-        // winit can't "Lock" on Windows; Confined + raw motion events works there.
-        let grab = match (on, cfg!(windows)) {
+        // winit can't "Lock" on Windows or X11; Confined + raw motion events works there.
+        let grab = match (on, confine_pointer()) {
             (false, _) => CursorGrab::None,
             (true, true) => CursorGrab::Confined,
             (true, false) => CursorGrab::Locked,
         };
         ctx.send_viewport_cmd(ViewportCommand::CursorGrab(grab));
         ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!on));
+    }
+
+    /// Optionally shrink the window to a small, title-bar-less HUD in a screen corner while the freecam
+    /// runs, so on a single monitor it doesn't cover the game, and restore it afterwards. The window
+    /// stays the focused one (keyboard and mouse input come from it), it just takes up far less room.
+    fn sync_compact(&mut self, ctx: &egui::Context) {
+        let want = self.config.ui.compact;
+        if want != self.compact {
+            self.compact = want;
+            if want {
+                // Remember the normal window only once: toggling again before a restore has finished
+                // must not save the HUD's size as the "original".
+                if self.saved_geom.is_none() {
+                    self.saved_geom = Some(ctx.input(|i| {
+                        let v = i.viewport();
+                        (v.outer_rect.map(|r| r.min), v.inner_rect.map(|r| r.size()))
+                    }));
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+                // Unknown (and ignored by the compositor) on Wayland; then the window just shrinks in place.
+                let pos = ctx
+                    .input(|i| i.viewport().monitor_size)
+                    .map(|m| corner_pos(&self.config.ui.compact_corner, m));
+                self.pending_geom = Some(PendingGeom { size: COMPACT_SIZE, pos, lock: true, frames: GEOM_FRAMES });
+            } else {
+                // Unlock and bring the title bar back first; the size follows a few frames later.
+                ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+                let (pos, size) = self.saved_geom.unwrap_or((None, None));
+                let size = size.unwrap_or_else(|| {
+                    egui::vec2(self.config.ui.window_width, self.config.ui.window_height)
+                });
+                self.pending_geom = Some(PendingGeom { size, pos, lock: false, frames: GEOM_FRAMES });
+            }
+        }
+        self.apply_pending_geom(ctx);
+    }
+
+    /// Sends the pending size/position twice (once the title-bar change has settled, and again to win
+    /// against a late window-manager adjustment), then locks the HUD's size if asked.
+    fn apply_pending_geom(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.pending_geom.as_mut() else {
+            return;
+        };
+        p.frames -= 1;
+        if p.frames == 4 || p.frames == 1 {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(p.size));
+            if let Some(pos) = p.pos {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+            }
+        }
+        if p.frames == 1 && p.lock {
+            ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
+        }
+        if p.frames == 0 {
+            self.pending_geom = None;
+            if !self.compact {
+                self.saved_geom = None;
+            }
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    /// The tiny panel shown instead of the full window while compacted. With no title bar, the grip on
+    /// the left edge is what moves the window.
+    fn compact_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, connected: bool) {
+        let mode = match self.mode {
+            Mode::Free => "Free",
+            Mode::Orbit => "Orbit",
+            Mode::Relative => "Relative",
+            Mode::Tripod => "Tripod",
+        };
+        let running = self.active || self.waiting_seed;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // Drag handle: a column of dots; dragging it moves the window.
+            let (rect, grip) = ui.allocate_exact_size(
+                egui::vec2(12.0, ui.available_height()),
+                egui::Sense::drag(),
+            );
+            let grip = grip.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move");
+            if grip.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            let color = if grip.hovered() || grip.dragged() {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            for dx in [-2.5, 2.5] {
+                for dy in [-6.0, 0.0, 6.0] {
+                    ui.painter().circle_filled(rect.center() + egui::vec2(dx, dy), 1.3, color);
+                }
+            }
+
+            ui.label(if self.active { format!("🟢 {mode}") } else { "⚪ Off".to_string() });
+            let tip = format!("{} restores the full window", self.kn(Action::ToggleCompact));
+            if ui.small_button("Expand").on_hover_text(tip).clicked() {
+                self.config.ui.compact = false;
+            }
+            let tip = format!("{} toggles the freecam", self.kn(Action::Toggle));
+            if running {
+                if ui.small_button("Off").on_hover_text(tip).clicked() {
+                    self.toggle_freecam(ctx);
+                }
+            } else if connected && ui.small_button("On").on_hover_text(tip).clicked() {
+                self.toggle_freecam(ctx);
+            }
+            if self.active
+                && !self.mouse_captured
+                && ui.small_button("Mouse").on_hover_text("Esc releases the mouse").clicked()
+            {
+                self.set_capture(ctx, true);
+            }
+        });
     }
 
     fn toggle_freecam(&mut self, ctx: &egui::Context) {
@@ -647,6 +820,7 @@ impl eframe::App for App {
             self.pending = None;
             self.set_capture(ctx, false);
         }
+        self.sync_compact(ctx);
 
         // Keep the follow target valid: default to the player, else the first racer.
         if !racers.is_empty()
@@ -676,6 +850,11 @@ impl eframe::App for App {
         let toggle = self.bind(Action::Toggle);
         if !typing && ctx.input(|i| toggle.pressed(i)) && connected {
             self.toggle_freecam(ctx);
+        }
+        let small = self.bind(Action::ToggleCompact);
+        if !typing && ctx.input(|i| small.pressed(i)) {
+            // Flips the live setting (the checkbox follows; "Save settings" makes it stick).
+            self.config.ui.compact = !self.config.ui.compact;
         }
         if self.mouse_captured && ctx.input(|i| i.key_pressed(Key::Escape) || !i.focused) {
             self.set_capture(ctx, false);
@@ -812,7 +991,21 @@ impl eframe::App for App {
             ctx.request_repaint(); // run at display rate while active
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let panel = if self.compact {
+            // Tight margins and an outline, since there is no title bar to mark the window's edge.
+            egui::CentralPanel::default().frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .stroke(ctx.style().visuals.widgets.noninteractive.bg_stroke),
+            )
+        } else {
+            egui::CentralPanel::default()
+        };
+        panel.show(ctx, |ui| {
+            if self.compact {
+                self.compact_ui(ui, ctx, connected);
+                return;
+            }
             ui.heading("Cinematic Club: FreeCam");
             ui.horizontal(|ui| {
                 ui.label(if connected { "🟢" } else { "🔴" });
@@ -923,6 +1116,23 @@ impl eframe::App for App {
             ui.add(egui::Slider::new(&mut self.cam.fov, self.cam.tune.min_fov..=self.cam.tune.max_fov).text("FOV"));
             ui.checkbox(&mut self.cam.smoothing, "Cinematic smoothing");
             ui.horizontal(|ui| {
+                ui.checkbox(&mut self.config.ui.compact, "Small window")
+                    .on_hover_text(
+                        "Shrinks this window to a small HUD (no title bar) so it stays out of the game's way on a \
+                         single monitor. It stays focused (input comes from it). The small-window key toggles it \
+                         too; drag the HUD by its left edge.",
+                    );
+                if self.config.ui.compact {
+                    egui::ComboBox::from_id_salt("compact_corner")
+                        .selected_text(self.config.ui.compact_corner.clone())
+                        .show_ui(ui, |ui| {
+                            for c in config::CORNERS {
+                                ui.selectable_value(&mut self.config.ui.compact_corner, c.to_string(), c);
+                            }
+                        });
+                }
+            });
+            ui.horizontal(|ui| {
                 if ui.button("Save settings").clicked() {
                     self.save_config();
                 }
@@ -1012,7 +1222,7 @@ impl eframe::App for App {
             let k = |a: Action| self.kn(a);
             let help = format!(
                 "{}{}{}{} move · {}/{} up/down · {} boost · mouse look · wheel speed\n\
-                 {}/{} roll · {} reset roll · {}/{} FOV · {} toggle · Esc release mouse\n\
+                 {}/{} roll · {} reset roll · {}/{} FOV · {} toggle · {} small window · Esc release mouse\n\
                  {}/{}/{}/{} Free/Orbit/Relative/Tripod · {}/{} previous/next racer · {} rotate-with-vehicle\n\
                  Orbit: mouse orbits, {}/{} or wheel = distance.  Relative: Free controls, in the car's space.\n\
                  Keep THIS window focused while flying.",
@@ -1029,6 +1239,7 @@ impl eframe::App for App {
                 k(Action::FovWider),
                 k(Action::FovNarrower),
                 k(Action::Toggle),
+                k(Action::ToggleCompact),
                 k(Action::ModeFree),
                 k(Action::ModeOrbit),
                 k(Action::ModeRelative),

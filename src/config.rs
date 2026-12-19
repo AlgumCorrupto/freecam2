@@ -150,11 +150,26 @@ impl Default for RelativeCfg {
 pub struct UiCfg {
     pub window_width: f32,
     pub window_height: f32,
+    /// Show the small, title-bar-less HUD instead of the full window (so it doesn't cover the game on a
+    /// single monitor). Toggled by a checkbox or the `toggle_compact` key; independent of whether the
+    /// freecam is running. The window stays focused, so the controls keep working.
+    #[serde(alias = "compact_when_active")]
+    pub compact: bool,
+    /// Where the HUD goes: "top-left", "top-right", "bottom-left" or "bottom-right" (ignored on Wayland,
+    /// where apps can't position their own windows).
+    pub compact_corner: String,
 }
+
+pub const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 
 impl Default for UiCfg {
     fn default() -> Self {
-        Self { window_width: 520.0, window_height: 640.0 }
+        Self {
+            window_width: 520.0,
+            window_height: 640.0,
+            compact: false,
+            compact_corner: "top-left".into(),
+        }
     }
 }
 
@@ -303,6 +318,10 @@ impl Config {
         fin(&mut u.window_height, d.ui.window_height);
         u.window_width = u.window_width.clamp(300.0, 4000.0);
         u.window_height = u.window_height.clamp(300.0, 4000.0);
+        u.compact_corner = u.compact_corner.trim().to_ascii_lowercase();
+        if !CORNERS.contains(&u.compact_corner.as_str()) {
+            u.compact_corner = d.ui.compact_corner.clone();
+        }
     }
 }
 
@@ -393,6 +412,21 @@ mod tests {
         assert_eq!(a(&["x"]), PathBuf::from("freecam.toml"));
         assert_eq!(a(&["x", "--config", "a.toml"]), PathBuf::from("a.toml"));
         assert_eq!(a(&["x", "--config=b.toml"]), PathBuf::from("b.toml"));
+    }
+
+    #[test]
+    fn compact_mode_defaults_off_parses_and_repairs() {
+        let d = Config::from_toml("").unwrap();
+        assert!(!d.ui.compact);
+        assert_eq!(d.ui.compact_corner, "top-left");
+        let c = Config::from_toml("[ui]\ncompact = true\ncompact_corner = \"Bottom-Right\"\n").unwrap();
+        assert!(c.ui.compact);
+        // The old key name still loads.
+        let old = Config::from_toml("[ui]\ncompact_when_active = true\n").unwrap();
+        assert!(old.ui.compact);
+        assert_eq!(c.ui.compact_corner, "bottom-right");
+        let bad = Config::from_toml("[ui]\ncompact_corner = \"middle\"\n").unwrap();
+        assert_eq!(bad.ui.compact_corner, "top-left");
     }
 
     #[test]
