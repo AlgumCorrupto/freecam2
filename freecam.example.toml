@@ -40,6 +40,8 @@ window_width = 520.0
 window_height = 640.0
 compact = false
 compact_corner = "top-left"
+# Windows: read keys and mouse system-wide so you can fly with the emulator fullscreen and focused.
+global_input = false
 
 [keys]
 forward = 'W'

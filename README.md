@@ -8,7 +8,9 @@ Mouse look + keyboard come from this egui window (it must be focused), not from 
 2. `cargo run --release`
 3. **P** (or the button) toggles the freecam. Esc releases the mouse.
 
-**Single monitor:** tick "Small window" (or set `compact = true` under `[ui]`), or press **H** (rebindable) to flip between the full window and a small HUD without a title bar. It goes to the chosen corner (`compact_corner`: `top-left`, `top-right`, `bottom-left`, `bottom-right`) so the game is visible, and it is independent of whether the freecam is running. Drag the HUD by the grip on its left edge; its Expand button (or **H** again) restores the full window. The window still has to stay focused, because keys and mouse come from it. On Wayland apps can't position their own windows, so the HUD shrinks in place.
+**Single monitor:** tick "Small window" (or set `compact = true` under `[ui]`), or press **H** (rebindable) to flip between the full window and a small HUD without a title bar. It goes to the chosen corner (`compact_corner`: `top-left`, `top-right`, `bottom-left`, `bottom-right`) so the game is visible, and it is independent of whether the freecam is running. Drag the HUD by the grip on its left edge; its Expand button (or **H** again) restores the full window. The window still has to stay focused, because keys and mouse come from it (unless you turn on global input, below). On Wayland apps can't position their own windows, so the HUD shrinks in place.
+
+**Emulator fullscreen (Windows):** tick "Global input" (or set `global_input = true` under `[ui]`). Keys and mouse are then read from the whole system, so this window doesn't need the focus: leave it open (behind the emulator is fine, but don't minimize it) and fly with PCSX2 focused and fullscreen. The freecam hotkey (**P**) works from the emulator too. While the freecam is on, the keys it uses are not passed on to the emulator, the mouse pointer is parked in the middle of the screen and re-centred every frame (so you may see it there), the wheel adjusts speed, and **Esc** gives the pointer back (Esc is also kept from the emulator while it is captured). The original pointer position is restored on release. Not available on other platforms, where the window must stay focused.
 
 Controls: WASD move, R/F up/down, Shift boost, wheel = speed, Q/E roll, O reset roll, Z/X FOV, H small/full window.
 
@@ -23,7 +25,7 @@ overwritten; defaults are used and the error is shown in the window.
 | `[camera]` (all modes) | `fov`, `min_fov`, `max_fov`, `fov_rate`, `speed`, `min_speed`, `max_speed`, `boost`, `accel`, `friction`, `wheel_speed_step`, `sensitivity` (rad/px), `smoothing`, `look_smooth`, `roll_rate`, `max_pitch_deg` |
 | `[orbit]` | `distance`, `min_distance`, `max_distance`, `elevation_deg`, `focus_height`, `zoom_rate`, `zoom_boost`, `wheel_zoom_step` |
 | `[relative]` | `speed`, `rotate_with_vehicle`, `chase_offset = [right, up, back]` |
-| `[ui]` | `window_width`, `window_height`, `compact`, `compact_corner` (small corner HUD instead of the full window; `compact_when_active` still loads as an alias) |
+| `[ui]` | `window_width`, `window_height`, `compact`, `compact_corner` (small corner HUD instead of the full window; `compact_when_active` still loads as an alias), `global_input` (Windows: read keys/mouse system-wide) |
 | `[keys]` | one key name per action (see below) |
 
 ### Keybinds

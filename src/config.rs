@@ -158,6 +158,9 @@ pub struct UiCfg {
     /// Where the HUD goes: "top-left", "top-right", "bottom-left" or "bottom-right" (ignored on Wayland,
     /// where apps can't position their own windows).
     pub compact_corner: String,
+    /// Windows only: read the keys and mouse from the whole system instead of this window, so the
+    /// freecam can be flown while the emulator (e.g. fullscreen) has the focus.
+    pub global_input: bool,
 }
 
 pub const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
@@ -169,6 +172,7 @@ impl Default for UiCfg {
             window_height: 640.0,
             compact: false,
             compact_corner: "top-left".into(),
+            global_input: false,
         }
     }
 }
@@ -418,6 +422,7 @@ mod tests {
     fn compact_mode_defaults_off_parses_and_repairs() {
         let d = Config::from_toml("").unwrap();
         assert!(!d.ui.compact);
+        assert!(!d.ui.global_input);
         assert_eq!(d.ui.compact_corner, "top-left");
         let c = Config::from_toml("[ui]\ncompact = true\ncompact_corner = \"Bottom-Right\"\n").unwrap();
         assert!(c.ui.compact);

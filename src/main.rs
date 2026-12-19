@@ -8,6 +8,7 @@ mod keybinds;
 mod mem;
 mod opponents;
 mod theme;
+mod winput;
 mod worker;
 
 use std::path::PathBuf;
@@ -83,21 +84,33 @@ enum Bind {
     Alt,
 }
 
+/// Where key state is read from: this window's egui input, or the system-wide snapshot (Windows
+/// "global input", which works while another program has the focus).
+enum KeySrc<'a> {
+    Egui(&'a egui::InputState),
+    Global(&'a winput::Snapshot),
+}
+
 impl Bind {
-    fn down(self, i: &egui::InputState) -> bool {
-        match self {
-            Bind::None => false,
-            Bind::Key(k) => i.key_down(k),
-            Bind::Shift => i.modifiers.shift,
-            Bind::Ctrl => i.modifiers.ctrl,
-            Bind::Alt => i.modifiers.alt,
+    fn down(self, s: &KeySrc) -> bool {
+        match (self, s) {
+            (Bind::None, _) => false,
+            (Bind::Key(k), KeySrc::Egui(i)) => i.key_down(k),
+            (Bind::Key(k), KeySrc::Global(g)) => winput::vk(k).map_or(false, |v| g.down[v as usize]),
+            (Bind::Shift, KeySrc::Egui(i)) => i.modifiers.shift,
+            (Bind::Ctrl, KeySrc::Egui(i)) => i.modifiers.ctrl,
+            (Bind::Alt, KeySrc::Egui(i)) => i.modifiers.alt,
+            (Bind::Shift, KeySrc::Global(g)) => g.down[winput::VK_SHIFT],
+            (Bind::Ctrl, KeySrc::Global(g)) => g.down[winput::VK_CONTROL],
+            (Bind::Alt, KeySrc::Global(g)) => g.down[winput::VK_MENU],
         }
     }
 
     /// Edge-triggered; only real keys (modifiers are only used as the held "boost").
-    fn pressed(self, i: &egui::InputState) -> bool {
-        match self {
-            Bind::Key(k) => i.key_pressed(k),
+    fn pressed(self, s: &KeySrc) -> bool {
+        match (self, s) {
+            (Bind::Key(k), KeySrc::Egui(i)) => i.key_pressed(k),
+            (Bind::Key(k), KeySrc::Global(g)) => winput::vk(k).map_or(false, |v| g.pressed[v as usize]),
             _ => false,
         }
     }
@@ -197,6 +210,10 @@ struct App {
     active: bool,
     waiting_seed: bool,
     mouse_captured: bool,
+    /// Global input was in effect at the previous frame (to notice the setting being switched).
+    global_applied: bool,
+    /// This frame's system-wide key/mouse state, when global input is on.
+    gsnap: Option<winput::Snapshot>,
     /// The window is currently shrunk to the HUD.
     compact: bool,
     /// Outer position and inner size from before the shrink, restored afterwards (each can be unknown,
@@ -242,6 +259,8 @@ impl App {
             active: false,
             waiting_seed: false,
             mouse_captured: false,
+            global_applied: false,
+            gsnap: None,
             compact: false,
             saved_geom: None,
             pending_geom: None,
@@ -477,11 +496,30 @@ impl App {
         }
     }
 
+    /// Windows "global input" is on: keys and mouse come from the whole system, not just this window.
+    fn global_on(&self) -> bool {
+        cfg!(windows) && self.config.ui.global_input
+    }
+
+    /// Key state from the active source (system-wide snapshot, else this window's input).
+    fn with_keys<R>(&self, ctx: &egui::Context, f: impl FnOnce(&KeySrc) -> R) -> R {
+        match &self.gsnap {
+            Some(g) => f(&KeySrc::Global(g)),
+            None => ctx.input(|i| f(&KeySrc::Egui(i))),
+        }
+    }
+
     fn set_capture(&mut self, ctx: &egui::Context, on: bool) {
         if self.mouse_captured == on {
             return;
         }
         self.mouse_captured = on;
+        if self.global_on() {
+            // The emulator has the focus: the pointer is read system-wide instead of being grabbed by
+            // this window (grabbing from an unfocused window would trap it in our small window).
+            winput::set_mouse_capture(on);
+            return;
+        }
         // winit can't "Lock" on Windows or X11; Confined + raw motion events works there.
         let grab = match (on, confine_pointer()) {
             (false, _) => CursorGrab::None,
@@ -739,23 +777,29 @@ impl App {
     }
 
     fn gather_input(&mut self, ctx: &egui::Context) -> Input {
-        ctx.input(|i| {
-            let b = &self.binds;
+        let captured = self.mouse_captured;
+        let b = &self.binds;
+        self.with_keys(ctx, |s| {
             let axis = |pos: Action, neg: Action| {
-                b[pos.index()].down(i) as i32 as f32 - b[neg.index()].down(i) as i32 as f32
+                b[pos.index()].down(s) as i32 as f32 - b[neg.index()].down(s) as i32 as f32
             };
             let mut look = (0.0f32, 0.0f32);
-            if self.mouse_captured {
-                let mut raw = egui::Vec2::ZERO;
-                for ev in &i.raw.events {
-                    if let egui::Event::MouseMoved(d) = ev {
-                        raw += *d;
+            if captured {
+                look = match s {
+                    KeySrc::Global(g) => g.mouse,
+                    KeySrc::Egui(i) => {
+                        let mut raw = egui::Vec2::ZERO;
+                        for ev in &i.raw.events {
+                            if let egui::Event::MouseMoved(d) = ev {
+                                raw += *d;
+                            }
+                        }
+                        if raw == egui::Vec2::ZERO {
+                            raw = i.pointer.delta(); // fallback when the backend sends no raw motion
+                        }
+                        (raw.x, raw.y)
                     }
-                }
-                if raw == egui::Vec2::ZERO {
-                    raw = i.pointer.delta(); // fallback when the backend sends no raw motion
-                }
-                look = (raw.x, raw.y);
+                };
             }
             Input {
                 look,
@@ -764,7 +808,7 @@ impl App {
                 vertical: axis(Action::Up, Action::Down),
                 roll: axis(Action::RollRight, Action::RollLeft),
                 fov: axis(Action::FovWider, Action::FovNarrower),
-                boost: b[Action::Boost.index()].down(i),
+                boost: b[Action::Boost.index()].down(s),
             }
         })
     }
@@ -802,6 +846,32 @@ impl eframe::App for App {
         // beats against the host's refresh rate); otherwise by the host's frame time.
         let ticks = vblanks.saturating_sub(self.last_vblanks);
         self.last_vblanks = vblanks;
+        // Key/mouse source: this window's input, or (Windows "global input") the whole system's.
+        let g_on = self.global_on();
+        if g_on != self.global_applied {
+            // Switched while a capture was held the other way: drop it with the mode that made it.
+            if self.mouse_captured {
+                if self.global_applied {
+                    winput::set_mouse_capture(false);
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+                    ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+                }
+                self.mouse_captured = false;
+            }
+            if !g_on {
+                winput::release_all();
+            }
+            self.global_applied = g_on;
+        }
+        if g_on {
+            winput::start();
+            self.gsnap = Some(winput::snapshot());
+            // Keep polling even when this window is idle or in the background.
+            ctx.request_repaint_after(std::time::Duration::from_millis(if self.active { 8 } else { 30 }));
+        } else {
+            self.gsnap = None;
+        }
         if let Some(res) = enable_result {
             self.waiting_seed = false;
             match res {
@@ -848,22 +918,41 @@ impl eframe::App for App {
             || self.keys_open
             || self.about_open;
         let toggle = self.bind(Action::Toggle);
-        if !typing && ctx.input(|i| toggle.pressed(i)) && connected {
+        if !typing && self.with_keys(ctx, |s| toggle.pressed(s)) && connected {
             self.toggle_freecam(ctx);
         }
         let small = self.bind(Action::ToggleCompact);
-        if !typing && ctx.input(|i| small.pressed(i)) {
+        if !typing && self.with_keys(ctx, |s| small.pressed(s)) {
             // Flips the live setting (the checkbox follows; "Save settings" makes it stick).
             self.config.ui.compact = !self.config.ui.compact;
         }
-        if self.mouse_captured && ctx.input(|i| i.key_pressed(Key::Escape) || !i.focused) {
+        let esc = match &self.gsnap {
+            Some(g) => g.pressed[winput::VK_ESCAPE],
+            None => ctx.input(|i| i.key_pressed(Key::Escape) || !i.focused),
+        };
+        if self.mouse_captured && esc {
             self.set_capture(ctx, false);
+        }
+        if self.gsnap.is_some() {
+            // While the freecam runs, its keys (and Esc, while the pointer is captured) don't reach the
+            // emulator. Not while typing into this window's own fields.
+            let mut vks: Vec<u8> = Action::ALL
+                .iter()
+                .filter_map(|&a| match self.binds[a.index()] {
+                    Bind::Key(k) => winput::vk(k),
+                    _ => None,
+                })
+                .collect();
+            if self.mouse_captured {
+                vks.push(winput::VK_ESCAPE as u8);
+            }
+            winput::set_swallow(self.active && !typing, &vks);
         }
 
         if self.active {
             if !typing {
-                let (k1, k2, k3, prev, next, g) = ctx.input(|i| {
-                    let p = |a: Action| self.binds[a.index()].pressed(i);
+                let (k1, k2, k3, prev, next, g) = self.with_keys(ctx, |s| {
+                    let p = |a: Action| self.binds[a.index()].pressed(s);
                     (
                         p(Action::ModeFree),
                         p(Action::ModeOrbit),
@@ -873,8 +962,8 @@ impl eframe::App for App {
                         p(Action::RotateWithVehicle),
                     )
                 });
-                let (k4, place) = ctx.input(|i| {
-                    let p = |a: Action| self.binds[a.index()].pressed(i);
+                let (k4, place) = self.with_keys(ctx, |s| {
+                    let p = |a: Action| self.binds[a.index()].pressed(s);
                     (p(Action::ModeTripod), p(Action::PlaceRacer))
                 });
                 if k4 {
@@ -912,8 +1001,12 @@ impl eframe::App for App {
                 inp.look = (0.0, 0.0);
             }
             let reset_roll = self.bind(Action::ResetRoll);
-            let (host_dt, scroll, o) =
-                ctx.input(|i| (i.stable_dt, i.smooth_scroll_delta.y, reset_roll.pressed(i)));
+            let host_dt = ctx.input(|i| i.stable_dt);
+            let o = self.with_keys(ctx, |s| reset_roll.pressed(s));
+            let scroll = match &self.gsnap {
+                Some(g) => g.wheel * 50.0, // egui counts one wheel notch as 50 points
+                None => ctx.input(|i| i.smooth_scroll_delta.y),
+            };
             let dt = if synced {
                 (ticks as f32 * TICK_DT).min(0.1)
             } else {
@@ -1132,6 +1225,15 @@ impl eframe::App for App {
                         });
                 }
             });
+            if cfg!(windows) {
+                ui.checkbox(&mut self.config.ui.global_input, "Global input (fly with the emulator focused / fullscreen)")
+                    .on_hover_text(
+                        "Reads the keys and mouse from the whole system, so this window doesn't need the focus. \
+                         While the freecam is on, the keys it uses are not passed to the emulator, the mouse \
+                         pointer is re-centred every frame and Esc releases it. This window must stay open (it \
+                         can be behind the emulator).",
+                    );
+            }
             ui.horizontal(|ui| {
                 if ui.button("Save settings").clicked() {
                     self.save_config();
@@ -1225,7 +1327,7 @@ impl eframe::App for App {
                  {}/{} roll · {} reset roll · {}/{} FOV · {} toggle · {} small window · Esc release mouse\n\
                  {}/{}/{}/{} Free/Orbit/Relative/Tripod · {}/{} previous/next racer · {} rotate-with-vehicle\n\
                  Orbit: mouse orbits, {}/{} or wheel = distance.  Relative: Free controls, in the car's space.\n\
-                 Keep THIS window focused while flying.",
+                 {}",
                 k(Action::Forward),
                 k(Action::Left),
                 k(Action::Back),
@@ -1249,6 +1351,11 @@ impl eframe::App for App {
                 k(Action::RotateWithVehicle),
                 k(Action::Forward),
                 k(Action::Back),
+                if self.global_on() {
+                    "Global input is on: the emulator can keep the focus."
+                } else {
+                    "Keep THIS window focused while flying."
+                },
             );
             ui.small(help);
         });
@@ -1259,6 +1366,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        winput::release_all();
         // Restore the game's original code before the process exits.
         let _ = self.tx.send(Cmd::Shutdown);
         if let Some(h) = self.worker.take() {
